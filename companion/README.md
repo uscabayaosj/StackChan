@@ -55,7 +55,7 @@ Open **Saoirse → Leave on Time** to view the route, leave time and estimated a
 
 ## Room monitoring
 
-Open **Saoirse → Room Monitoring** for recent temperature, humidity and pressure from the connected ENV III. Set a one-time alert in the app or say “Tell me if this room stays below 18 degrees for half an hour.” Saoirse must be online with the sensor attached. A gap in temperature readings restarts the threshold timer. The relay keeps the latest two hours of readings, and alerts use the companion’s existing notification setting.
+Open **Saoirse → Room Monitoring** for up to two hours of temperature, humidity and pressure readings from the connected ENV III. Set a one-time alert in the app or say “Tell me if this room stays below 18 degrees for half an hour.” Saoirse must be online with the sensor attached. A gap in temperature readings restarts the threshold timer. Room alerts use the companion’s existing notification setting.
 
 ## Reminders and notes
 
