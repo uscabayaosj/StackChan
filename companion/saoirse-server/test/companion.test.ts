@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import { createServer } from 'node:http';
 import { CloudCompanion, type RelayCache } from '../src/cloud_companion.js';
@@ -63,6 +63,27 @@ afterEach(async () => {
 });
 
 describe('Saoirse companion relay', () => {
+  it('uses a dedicated credential for the outbound home worker', async () => {
+    const token = 'home-bridge-test-credential-long-enough';
+    vi.stubEnv('SAOIRSE_HOME_BRIDGE_TOKEN', token);
+    vi.stubEnv('SAOIRSE_HOME_ASSISTANT_DEVICES', '[{"id":"switch.desk_outlet","name":"desk outlet"}]');
+    const api = new CloudCompanion(config, appToken, deviceId, 'postgresql://test:fake@database.invalid/unused');
+    const local = createServer((req, res) => void api.handle(req, res, req.url ?? '/'));
+    await new Promise<void>(resolve => local.listen(0, '127.0.0.1', resolve));
+    const endpoint = 'http://127.0.0.1:' + (local.address() as AddressInfo).port;
+    const bridgeAuth = { authorization: 'Bearer ' + token };
+    try {
+      expect((await fetch(endpoint + '/home-bridge/poll', { headers: appAuth })).status).toBe(401);
+      expect((await fetch(endpoint + '/home-bridge/poll', { headers: robotAuth })).status).toBe(401);
+      expect((await fetch(endpoint + '/home-bridge/poll', { headers: bridgeAuth, method: 'POST' })).status).toBe(405);
+      expect((await fetch(endpoint + '/smart-home', { headers: bridgeAuth })).status).toBe(401);
+    } finally {
+      local.closeAllConnections();
+      await new Promise<void>(resolve => local.close(() => resolve()));
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('separates app pairing, device credentials and device identity', async () => {
     expect((await route('status', { headers: robotAuth })).status).toBe(401);
     expect((await route('robot/poll')).status).toBe(401);

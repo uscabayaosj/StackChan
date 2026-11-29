@@ -12,6 +12,7 @@ import { LeavePlans, type LeavePlanTick, type ScheduleLeavePlan } from './leave_
 import { ICloudCalendar } from './icloud_calendar.js';
 import { ICloudDav } from './icloud_dav.js';
 import { HomeControls, type HomeRequest } from './home_control.js';
+import { HomeBridge } from './home_bridge.js';
 import { formatPersonalDueAt, type PersonalRequest } from './personal_request.js';
 import { PersonalTasks, type PersonalReminderTick, type SchedulePersonalReminder } from './personal_tasks.js';
 import { readRoomSample, RoomMonitor, type RoomRuleInput } from './room_monitor.js';
@@ -63,7 +64,8 @@ export class CloudCompanion implements CompanionService {
   private readonly departurePlans: LeavePlans;
   private readonly personal: PersonalTasks;
   private readonly rooms: RoomMonitor;
-  private readonly home = HomeControls.fromEnvironment();
+  private readonly homeBridge?: HomeBridge;
+  private readonly home?: HomeControls;
   readonly robotURL: string;
 
   constructor(
@@ -82,6 +84,11 @@ export class CloudCompanion implements CompanionService {
     url.protocol = 'https:';
     this.robotURL = new URL(prefix + '/robot', url).href;
     this.sql = neon(connection);
+    const bridgeToken = process.env.SAOIRSE_HOME_BRIDGE_TOKEN?.trim();
+    if (bridgeToken && ![token, cfg.deviceToken, cfg.otaSecret].includes(bridgeToken)) {
+      this.homeBridge = HomeBridge.fromEnvironment(this.sql, process.env, cache);
+    }
+    this.home = this.homeBridge?.controls ?? HomeControls.fromEnvironment();
     const push = this.push;
     this.watches = new BusWatches(this.sql, jobs?.busWatch, async watch =>
       push ? this.notify(registration => push.sendBusWatch(registration, watch)) : false);
@@ -324,6 +331,20 @@ export class CloudCompanion implements CompanionService {
     const route = path.startsWith(prefix + '/') ? path.slice(prefix.length) : path;
     try {
       const target = new URL(req.url ?? '/', 'http://localhost');
+      if (route === '/home-bridge/poll' || route === '/home-bridge/result') {
+        const bridge = this.homeBridge;
+        if (!bridge) return send(res, 404, { error: 'Companion endpoint not found.' });
+        if (!bridge.authorized(req.headers.authorization ?? '')) return send(res, 401, { error: 'Check the bridge credential.' });
+        if (req.method === 'GET' && route === '/home-bridge/poll') {
+          const job = await bridge.claim();
+          return job ? send(res, 200, job) : send(res, 204);
+        }
+        if (req.method === 'POST' && route === '/home-bridge/result') {
+          await bridge.finish(await json(req));
+          return send(res, 204);
+        }
+        return send(res, 405, { error: 'Unsupported method.' });
+      }
       const robot = route === '/robot/poll' || route === '/robot/result';
       if (!bearerMatches(req.headers.authorization ?? '', robot ? this.cfg.deviceToken : this.token) ||
           (robot && !this.owns(String(req.headers['device-id'] ?? '')))) {
@@ -389,10 +410,10 @@ export class CloudCompanion implements CompanionService {
           return send(res, 204);
         }
         case 'GET /smart-home':
-          return send(res, 200, { configured: !!this.home, devices: await this.home?.list(AbortSignal.timeout(6500)) ?? [] });
+          return send(res, 200, { configured: !!this.home, devices: await this.home?.list(AbortSignal.timeout(14000)) ?? [] });
         case 'POST /smart-home':
           if (!this.home) throw new RequestError(503, 'Smart Home isn’t connected yet.');
-          return send(res, 200, await this.home.apply(await json(req), AbortSignal.timeout(6500)));
+          return send(res, 200, await this.home.apply(await json(req), AbortSignal.timeout(14000)));
         case 'GET /notifications':
           return send(res, 200, { environments: Object.entries(pushEnvironments)
             .filter(([, environment]) => this.push?.supports(environment)).map(([environment]) => environment) });

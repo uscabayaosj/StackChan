@@ -113,4 +113,13 @@ CREATE TABLE IF NOT EXISTS companion_room_rule (
   claimed_at bigint
 );
 
+CREATE TABLE IF NOT EXISTS companion_home_bridge (
+  slot boolean PRIMARY KEY DEFAULT true CHECK (slot),
+  id uuid NOT NULL,
+  command jsonb NOT NULL,
+  state text NOT NULL CHECK (state IN ('queued','claimed','done','consumed')),
+  result jsonb,
+  expires_at timestamptz NOT NULL
+);
+
 COMMIT;

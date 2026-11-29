@@ -548,7 +548,7 @@ export class Session {
         this.directionsQuestion = undefined;
         this.calendar?.reset();
         try {
-          full = await callWithDeadline('Saoirse controls', 9000, signal, async s => {
+          full = await callWithDeadline('Saoirse controls', homeRequest ? 14000 : 9000, signal, async s => {
             if (personalRequest && this.deps.personalAction) return this.deps.personalAction(personalRequest, s);
             if (roomRequest && this.deps.setRoomRule) return this.deps.setRoomRule(roomRequest, s);
             if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);

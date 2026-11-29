@@ -1,7 +1,7 @@
 import { RequestError } from './companion.js';
 
 type HomeDevice = { id: string; name: string; type: 'light' | 'switch'; dimmable: boolean };
-type HomeState = Omit<HomeDevice, 'dimmable'> & {
+export type HomeState = Omit<HomeDevice, 'dimmable'> & {
   state: 'on' | 'off' | 'unavailable';
   brightnessPercent?: number;
 };
@@ -32,75 +32,159 @@ export function parseHomeRequest(text: string): HomeRequest | undefined {
   return { name, action: 'status' };
 }
 
-export class HomeControls {
-  private constructor(private readonly origin: string, private readonly token: string,
-    private readonly devices: HomeDevice[], private readonly fetchImpl: typeof fetch) {}
+export type HomeCommand =
+  | { action: 'list'; ids: string[] }
+  | { action: 'read' | 'on' | 'off'; id: string }
+  | { action: 'brightness'; id: string; brightnessPercent: number };
+export type HomeExchange = (command: HomeCommand, signal: AbortSignal) => Promise<unknown>;
+const entityId = /^(?:light|switch)\.[a-z0-9_]{1,80}$/;
 
-  static fromEnvironment(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): HomeControls | undefined {
-    const { SAOIRSE_HOME_ASSISTANT_URL, SAOIRSE_HOME_ASSISTANT_TOKEN, SAOIRSE_HOME_ASSISTANT_DEVICES } = env;
-    if (!SAOIRSE_HOME_ASSISTANT_URL || !SAOIRSE_HOME_ASSISTANT_TOKEN?.trim() || !SAOIRSE_HOME_ASSISTANT_DEVICES) return;
-    try {
-      const url = new URL(SAOIRSE_HOME_ASSISTANT_URL);
-      if (url.protocol !== 'https:' || url.pathname !== '/' || url.username || url.password || url.search || url.hash) return;
-      const entries: unknown = JSON.parse(SAOIRSE_HOME_ASSISTANT_DEVICES);
-      if (!Array.isArray(entries) || entries.length < 1 || entries.length > 16) return;
-      const devices: HomeDevice[] = [];
-      for (const entry of entries) {
-        if (!entry || typeof entry.id !== 'string' || !/^(?:light|switch)\.[a-z0-9_]{1,80}$/.test(entry.id) ||
-            typeof entry.name !== 'string' || !entry.name.trim() || entry.name.length > 60 ||
-            devices.some(device => device.id === entry.id || alias(device.name) === alias(entry.name))) return;
-        const type = entry.id.startsWith('light.') ? 'light' : 'switch';
-        devices.push({ id: entry.id, name: entry.name.trim(), type, dimmable: type === 'light' && entry.dimmable === true });
-      }
-      return new HomeControls(url.origin, SAOIRSE_HOME_ASSISTANT_TOKEN.trim(), devices, fetchImpl);
-    } catch { return undefined; }
-  }
+function approvedDevices(env: NodeJS.ProcessEnv): HomeDevice[] | undefined {
+  try {
+    const entries: unknown = JSON.parse(env.SAOIRSE_HOME_ASSISTANT_DEVICES ?? '');
+    if (!Array.isArray(entries) || entries.length < 1 || entries.length > 16) return;
+    const devices: HomeDevice[] = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry.id !== 'string' || !entityId.test(entry.id) ||
+          typeof entry.name !== 'string' || !entry.name.trim() || entry.name.length > 60 ||
+          devices.some(device => device.id === entry.id || alias(device.name) === alias(entry.name))) return;
+      const type = entry.id.startsWith('light.') ? 'light' : 'switch';
+      devices.push({ id: entry.id, name: entry.name.trim(), type, dimmable: type === 'light' && entry.dimmable === true });
+    }
+    return devices;
+  } catch { return; }
+}
 
-  private async request(path: string, signal: AbortSignal, body?: Record<string, unknown>) {
-    const response = await this.fetchImpl(`${this.origin}/api/${path}`, {
-      method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${this.token}`, 'content-type': 'application/json' },
+// The Mac operator pins a private address; arbitrary DNS names are not trusted for a local HA bearer.
+function privateHost(host: string): boolean {
+  if (host === 'localhost' || host === '[::1]') return true;
+  if (host.startsWith('[')) return /^\[(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/i.test(host);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const [a, b] = host.split('.').map(Number);
+  return a === 10 || a === 127 || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31;
+}
+
+function haExchange(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, local: boolean): HomeExchange | undefined {
+  const token = env.SAOIRSE_HOME_ASSISTANT_TOKEN?.trim();
+  if (!token) return;
+  let url: URL;
+  try { url = new URL(env.SAOIRSE_HOME_ASSISTANT_URL ?? ''); } catch { return; }
+  if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) return;
+  if (local ? !['http:', 'https:'].includes(url.protocol) || !privateHost(url.hostname) : url.protocol !== 'https:') return;
+
+  async function request(path: string, signal: AbortSignal, body?: Record<string, unknown>) {
+    const response = await fetchImpl(`${url.origin}/api/${path}`, {
+      method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
     });
-    if (!response.ok) throw new RequestError(503, 'Saoirse could not reach Home Assistant.');
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new RequestError(503, 'Saoirse could not reach Home Assistant.');
+    }
     return response;
   }
-
-  private async read(device: HomeDevice, signal: AbortSignal): Promise<HomeState> {
-    const { id, name, type, dimmable } = device;
+  async function read(id: string, signal: AbortSignal) {
     try {
-      const value = await (await this.request(`states/${id}`, signal)).json();
+      const value = await (await request(`states/${id}`, signal)).json();
       const state = value?.state === 'on' || value?.state === 'off' ? value.state : 'unavailable';
       const brightness = value?.attributes?.brightness;
-      const brightnessPercent = dimmable && state === 'off' ? 0 :
-        dimmable && state === 'on' && Number.isFinite(brightness) && brightness >= 0 && brightness <= 255
-          ? Math.round(brightness * 100 / 255) : undefined;
-      return { id, name, type, state, brightnessPercent };
-    } catch { return { id, name, type, state: 'unavailable' }; }
+      return { id, state, brightnessPercent: state === 'on' && Number.isFinite(brightness) && brightness >= 0 && brightness <= 255
+        ? Math.round(brightness * 100 / 255) : undefined };
+    } catch { signal.throwIfAborted(); return { id, state: 'unavailable' }; }
+  }
+  return async (command, signal) => {
+    if (command.action === 'list') return Promise.all(command.ids.map(id => read(id, signal)));
+    if (command.action !== 'read') {
+      const target = command.action === 'off' || command.action === 'brightness' && command.brightnessPercent === 0 ? 'off' : 'on';
+      const domain = command.id.split('.')[0];
+      const body = { entity_id: command.id, ...(command.action === 'brightness' && target === 'on' ? { brightness_pct: command.brightnessPercent } : {}) };
+      const response = await request(`services/${domain}/turn_${target}`, signal, body);
+      await response.body?.cancel();
+    }
+    return [await read(command.id, signal)];
+  };
+}
+
+function validPercent(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
+}
+
+export class HomeControls {
+  private constructor(private readonly devices: HomeDevice[], private readonly exchange: HomeExchange) {}
+
+  static fromExchange(env: NodeJS.ProcessEnv, exchange: HomeExchange): HomeControls | undefined {
+    const devices = approvedDevices(env);
+    if (devices) return new HomeControls(devices, exchange);
   }
 
-  async list(signal: AbortSignal): Promise<HomeState[]> {
-    return Promise.all(this.devices.map(device => this.read(device, signal)));
+  static fromEnvironment(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): HomeControls | undefined {
+    const exchange = haExchange(env, fetchImpl, false);
+    if (exchange) return HomeControls.fromExchange(env, exchange);
+  }
+
+  static fromWorkerEnvironment(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch = fetch): HomeControls | undefined {
+    const exchange = haExchange(env, fetchImpl, true);
+    if (exchange) return HomeControls.fromExchange(env, exchange);
+  }
+
+  private find(id: unknown): HomeDevice {
+    const device = this.devices.find(candidate => candidate.id === id);
+    if (!device) throw new RequestError(404, 'Choose an approved smart-home device.');
+    return device;
+  }
+
+  // Both the relay and the LAN worker validate their own allowlist before dispatching a command.
+  private command(input: Record<string, unknown>): HomeCommand {
+    const { action, id, brightnessPercent } = input;
+    if (action === 'list') {
+      if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > 16 || new Set(input.ids).size !== input.ids.length) {
+        throw new RequestError(400, 'Choose approved devices to read.');
+      }
+      return { action, ids: input.ids.map(value => this.find(value).id) };
+    }
+    const device = this.find(id);
+    if (action === 'read' || action === 'on' || action === 'off') return { action, id: device.id };
+    if (action !== 'brightness') throw new RequestError(400, 'Choose a supported control.');
+    if (!device.dimmable || !validPercent(brightnessPercent)) {
+      throw new RequestError(400, 'Choose a brightness between zero and 100 for an approved dimmable light.');
+    }
+    return { action, id: device.id, brightnessPercent };
+  }
+
+  async execute(input: Record<string, unknown>, signal: AbortSignal): Promise<HomeState[]> {
+    signal.throwIfAborted();
+    const command = this.command(input);
+    return this.confirm(command, await this.exchange(command, signal));
+  }
+
+  confirm(command: HomeCommand, rows: unknown): HomeState[] {
+    const ids = command.action === 'list' ? command.ids : [command.id];
+    const unconfirmed = () => new RequestError(502, 'The request was sent, but Saoirse could not confirm the device state.');
+    if (!Array.isArray(rows) || rows.length !== ids.length) throw unconfirmed();
+    const states = ids.map(id => {
+      const row = rows.find(value => value?.id === id);
+      if (!row || !['on', 'off', 'unavailable'].includes(row.state)) throw unconfirmed();
+      const { name, type, dimmable } = this.find(id);
+      const brightnessPercent = dimmable && row.state === 'off' ? 0 :
+        dimmable && row.state === 'on' && validPercent(row.brightnessPercent) ? row.brightnessPercent : undefined;
+      return { id, name, type, state: row.state as HomeState['state'], brightnessPercent };
+    });
+    if (command.action !== 'list' && command.action !== 'read') {
+      const target = command.action === 'off' || command.action === 'brightness' && command.brightnessPercent === 0 ? 'off' : 'on';
+      const measured = states[0];
+      if (measured.state !== target || command.action === 'brightness' && target === 'on' &&
+          (measured.brightnessPercent === undefined || Math.abs(measured.brightnessPercent - command.brightnessPercent) > 1)) throw unconfirmed();
+    }
+    return states;
+  }
+
+  list(signal: AbortSignal): Promise<HomeState[]> {
+    return this.execute({ action: 'list', ids: this.devices.map(device => device.id) }, signal);
   }
 
   async apply(input: Record<string, unknown>, signal: AbortSignal): Promise<HomeState> {
-    const device = this.devices.find(candidate => candidate.id === input.id);
-    if (!device) throw new RequestError(404, 'Choose an approved smart-home device.');
-    const { action, brightnessPercent } = input;
-    if (action !== 'on' && action !== 'off' && action !== 'brightness') throw new RequestError(400, 'Choose a supported control.');
-    if (action === 'brightness' && (!device.dimmable || typeof brightnessPercent !== 'number' ||
-        !Number.isInteger(brightnessPercent) || brightnessPercent < 0 || brightnessPercent > 100)) {
-      throw new RequestError(400, 'Choose a brightness between zero and 100 for an approved dimmable light.');
-    }
-    const target = action === 'off' || action === 'brightness' && brightnessPercent === 0 ? 'off' : 'on';
-    const body = { entity_id: device.id, ...(action === 'brightness' && target === 'on' ? { brightness_pct: brightnessPercent } : {}) };
-    const response = await this.request(`services/${device.type}/turn_${target}`, signal, body);
-    await response.body?.cancel();
-    const state = await this.read(device, signal);
-    if (state.state !== target || action === 'brightness' && target === 'on' &&
-        (state.brightnessPercent === undefined || Math.abs(state.brightnessPercent - (brightnessPercent as number)) > 1)) {
-      throw new RequestError(502, 'The command was sent, but Saoirse could not confirm the device state.');
-    }
-    return state;
+    if (!['on', 'off', 'brightness'].includes(String(input.action))) throw new RequestError(400, 'Choose a supported control.');
+    return (await this.execute(input, signal))[0];
   }
 
   async speak(request: HomeRequest, signal: AbortSignal): Promise<string> {
@@ -108,8 +192,7 @@ export class HomeControls {
     const device = this.devices.find(candidate => alias(candidate.name) === request.name);
     if (!device) return 'I couldn’t match that name to an approved smart-home device.';
     try {
-      const state = request.action === 'status' ? await this.read(device, signal) :
-        await this.apply({ ...request, id: device.id }, signal);
+      const [state] = await this.execute({ ...request, action: request.action === 'status' ? 'read' : request.action, id: device.id }, signal);
       if (state.state === 'unavailable') return `I couldn’t read ${device.name} just now.`;
       return request.action === 'brightness' && state.state === 'on'
         ? `${device.name} is set to ${state.brightnessPercent} percent.` : `${device.name} is ${state.state}.`;
