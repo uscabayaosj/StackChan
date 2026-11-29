@@ -2,13 +2,18 @@ import SwiftUI
 
 @main
 struct SaoirseApp: App {
+    @UIApplicationDelegateAdaptor(SaoirseAppDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup { CompanionTabs() }
     }
 }
 
 private struct CompanionTabs: View {
-    @State private var device = CompanionState()
+    @State private var device = CompanionState(clearNotificationRegistration: { client in
+        try await RouteNotifications.shared.clearRegistration(using: client)
+    })
+    @State private var notifications = RouteNotifications.shared
     @State private var pairing = false
     @State private var tab = 0
     @Environment(\.scenePhase) private var scenePhase
@@ -31,14 +36,29 @@ private struct CompanionTabs: View {
             .tabItem { Label("History", systemImage: "bubble.left.and.bubble.right") }.tag(2)
 
             NavigationStack {
-                SettingsView(device: device, pair: { pairing = true })
+                SettingsView(device: device, notifications: notifications, pair: { pairing = true })
             }
             .tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
         .sheet(isPresented: $pairing) { PairingView(device: device) }
+        .sheet(item: $notifications.openedRoute) { notice in
+            NotifiedDirectionsView(device: device, routeID: notice.routeID)
+        }
+        .onChange(of: notifications.openedRoute?.id, initial: true) {
+            if notifications.openedRoute != nil { tab = 0 }
+        }
         .tint(SaoirseTheme.action)
         .task(id: scenePhase == .active ? device.pairing : nil) {
-            if scenePhase == .active { await device.monitor() }
+            if scenePhase == .active { await notifications.refresh(using: device.client) }
+        }
+        .task(id: scenePhase == .active ? device.pairing : nil) {
+            guard scenePhase == .active else { return }
+            var arrivals = RouteArrivals()
+            await device.monitor { status in
+                if let routeID = arrivals.receive(status.directionsId) {
+                    await notifications.alertForNewRoute(routeID)
+                }
+            }
         }
     }
 }

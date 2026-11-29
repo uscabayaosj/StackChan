@@ -251,6 +251,9 @@ export class Companion implements CompanionService {
         case 'GET /directions':
           send(res, 200, { route: this.latestDirections() });
           break;
+        case 'GET /notifications':
+          send(res, 200, { environments: [] });
+          break;
         case 'POST /command':
           this.command(await json(req), res);
           break;

@@ -2,9 +2,12 @@ import SwiftUI
 
 struct SettingsView: View {
     let device: CompanionState
+    let notifications: RouteNotifications
     let pair: () -> Void
     @State private var unpairing = false
+    @State private var removingPairing = false
     @State private var error: String?
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         List {
@@ -21,11 +24,44 @@ struct SettingsView: View {
                 }
             }
             .listRowBackground(SaoirseTheme.surface)
+            Section {
+                Toggle("Route alerts", systemImage: "bell", isOn: Binding(get: { notifications.enabled }, set: { enabled in
+                    guard let client = device.client else { return }
+                    Task { await notifications.setEnabled(enabled, using: client) }
+                }))
+                .disabled(device.client == nil || notifications.changing || removingPairing)
+                switch notifications.status {
+                case .checking: ProgressView("Setting up push alerts…")
+                case .blocked:
+                    Button("Open iPhone notification settings") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
+                    }
+                case .failed(let message):
+                    Text(message).foregroundStyle(.secondary)
+                    Button("Try again") {
+                        guard let client = device.client else { return }
+                        Task { await notifications.setEnabled(notifications.enabled, using: client) }
+                    }
+                    .disabled(device.client == nil || notifications.changing || removingPairing)
+                default: EmptyView()
+                }
+            } header: {
+                Text("Notifications")
+            } footer: {
+                if notifications.status == .foreground {
+                    Text("Alerts appear while the companion app is open. This build needs push setup for lock-screen delivery.")
+                } else {
+                    Text("Get an alert when Saoirse sends directions. Tap it to open the route.")
+                }
+            }
+            .listRowBackground(SaoirseTheme.surface)
             Section("Remote access") {
                 if let relay = device.pairing?.server.host() {
                     LabeledContent("Relay", value: relay)
                     Button("Change pairing", systemImage: "link", action: pair)
+                        .disabled(removingPairing)
                     Button("Remove pairing", systemImage: "link.badge.minus", role: .destructive) { unpairing = true }
+                        .disabled(removingPairing)
                 } else {
                     Button("Pair Saoirse", systemImage: "link", action: pair)
                 }
@@ -37,8 +73,12 @@ struct SettingsView: View {
         .navigationTitle("Settings")
         .alert("Remove this pairing?", isPresented: $unpairing) {
             Button("Remove", role: .destructive) {
-                do { try device.unpair(); error = nil }
-                catch { self.error = error.localizedDescription }
+                removingPairing = true
+                Task {
+                    defer { removingPairing = false }
+                    do { try await device.unpair(); error = nil }
+                    catch { self.error = error.localizedDescription }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: {

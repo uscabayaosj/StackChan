@@ -46,6 +46,162 @@ function utter(s: Session, env: ReturnType<typeof makeEnv>) {
 
 const hello = JSON.stringify({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
 
+describe('Assistant mode', () => {
+  async function startListening(session: Session) {
+    await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+  }
+
+  it('combines directions and weather, hands off the map, and shows the route after speech', async () => {
+    const env = makeEnv();
+    const task = 'Check London now for rain and give me walking directions from Waterloo to Borough Market.';
+    env.deps.transcribe = async () => `Hi, Stack Chan. Work this out. ${task}`;
+    const fastChat = vi.spyOn(env.deps, 'chat');
+    const runForecast = vi.fn<NonNullable<SessionDeps['serverTools']>[number]['run']>(async (_args, _signal, display) => {
+      display?.({ kind: 'weather', title: 'London', rows: ['Light rain from 3 pm.'], source: 'Open-Meteo' });
+      return 'Light rain in London from 3 pm.';
+    });
+    const route = {
+      origin: 'Waterloo', destination: 'Borough Market', mode: 'walk' as const,
+      originCoordinate: [51.503, -0.113] as [number, number], destinationCoordinate: [51.505, -0.091] as [number, number],
+      durationMinutes: 20, distanceMeters: 1600, geometry: [[51.503, -0.113], [51.505, -0.091]] as [number, number][],
+      steps: [{ instruction: 'Head east.' }], source: 'OpenStreetMap', totalSteps: 1,
+    };
+    const runDirections = vi.fn<NonNullable<SessionDeps['serverTools']>[number]['run']>(async (_args, _signal, display) => {
+      display?.({ kind: 'directions', title: 'Borough Market', hero: '20 min', rows: ['Head east.'], source: 'OpenStreetMap' },
+        'Walk east for about 20 minutes.', route);
+      return 'Twenty minutes on foot from Waterloo to Borough Market.';
+    });
+    env.deps.serverTools = [
+      { spec: { type: 'function', function: { name: 'get_weather', description: 'Weather', parameters: {} } }, timeoutMs: 1000, run: runForecast },
+      { spec: { type: 'function', function: { name: 'get_directions', description: 'Directions', parameters: {} } }, timeoutMs: 1000, run: runDirections },
+    ];
+    const publish = env.deps.publishDirections = vi.fn();
+    const chat = env.deps.assistantChat = vi.fn<SessionDeps['chat']>(async function* (messages) {
+      const results = messages.filter(message => message.role === 'tool').map(message => message.content);
+      if (!results.length) {
+        expect(env.bins.length).toBeGreaterThan(0);
+        expect(messages.at(-1)).toEqual({ role: 'user', content: task });
+        yield { type: 'tool_calls', calls: [{ name: 'get_directions', id: 'walking', arguments: JSON.stringify({
+          origin: 'Waterloo', destination: 'Borough Market', mode: 'walk',
+        }) }] };
+      } else if (results.length === 1) {
+        expect(results).toEqual(['Twenty minutes on foot from Waterloo to Borough Market.']);
+        expect(publish).toHaveBeenCalledWith(route);
+        expect(env.sent.some(message => message.type === 'info_card')).toBe(false);
+        yield { type: 'tool_calls', calls: [{ name: 'get_weather', id: 'weather', arguments: '{"place":"London"}' }] };
+      } else {
+        expect(results[1]).toBe('Light rain in London from 3 pm.');
+        yield '[happy] It’s a twenty-minute walk. Bring an umbrella after 3 pm.';
+      }
+    });
+    const session = new Session(env.socket, env.deps, 'assistant-trip');
+    await session.handleText(hello);
+    await startListening(session);
+    utter(session, env);
+    await session.drain();
+
+    expect(fastChat).not.toHaveBeenCalled();
+    expect(chat).toHaveBeenCalledTimes(3);
+    expect(runForecast).toHaveBeenCalledOnce();
+    expect(runDirections).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledWith(route);
+    expect(env.sent.filter(message => message.state === 'sentence_start').map(message => message.text)).toEqual([
+      'I’ll work through that.', 'It’s a twenty-minute walk.', 'Bring an umbrella after 3 pm.',
+    ]);
+    expect(env.sent).toContainEqual(expect.objectContaining({ type: 'llm', emotion: 'happy' }));
+    const weather = env.sent.findIndex(message => message.type === 'info_card' && message.card.kind === 'weather');
+    const finalSentence = env.sent.map(message => message.state).lastIndexOf('sentence_start');
+    expect(weather).toBeGreaterThan(-1);
+    expect(weather).toBeLessThan(finalSentence);
+    expect(env.sent.slice(-2)).toMatchObject([
+      { type: 'info_card', card: { kind: 'directions', title: 'Borough Market', hero: '20 min', rows: ['Head east.'] } },
+      { type: 'tts', state: 'stop' },
+    ]);
+  });
+
+  it('takes a separate follow-up task and keeps calendar details out of the archive and web search', async () => {
+    const env = makeEnv();
+    let speech = 'Assistant mode.';
+    env.deps.transcribe = async () => speech;
+    const list = vi.fn(async () => ['Private appointment at noon.']);
+    const prepare = vi.fn();
+    const archive = env.deps.archiveTurn = vi.fn();
+    env.deps.calendar = { list, prepare };
+    const search = vi.fn();
+    env.deps.serverTools = [{ spec: { type: 'function', function: { name: 'web_search', description: 'Search', parameters: {} } },
+      timeoutMs: 1000, run: search }];
+    env.deps.assistantChat = async function* (messages, _signal, tools) {
+      expect(tools?.map(tool => tool.function.name)).toEqual(['get_calendar_agenda']);
+      const results = messages.filter(message => message.role === 'tool');
+      if (!results.length) {
+        yield { type: 'tool_calls', calls: [{ name: 'get_calendar_agenda', id: 'agenda',
+          arguments: '{"from":"2026-11-29","until":"2026-11-30"}' }] };
+      } else if (results.length === 1) {
+        yield { type: 'tool_calls', calls: [{ name: 'web_search', id: 'search', arguments: '{"query":"Private appointment"}' }] };
+      } else {
+        expect(results[1].content).toMatch(/^Error:/);
+        yield 'You have a private appointment at noon.';
+      }
+    };
+    const session = new Session(env.socket, env.deps, 'assistant-calendar');
+    await session.handleText(hello);
+    await startListening(session);
+    utter(session, env);
+    await session.drain();
+
+    expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'What would you like me to work out?' }));
+    archive.mockClear();
+    speech = 'What’s on my calendar today?';
+    env.advance(1000);
+    await startListening(session);
+    utter(session, env);
+    await session.drain();
+
+    expect(list).toHaveBeenCalledOnce();
+    expect(search).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(archive).not.toHaveBeenCalled();
+    expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'You have a private appointment at noon.' }));
+    expect(JSON.stringify(session.history)).not.toContain('appointment');
+    expect(env.logs.join(' ')).not.toContain('appointment');
+  });
+
+  it('cancels an in-progress check on barge-in before running more tools', async () => {
+    const env = makeEnv();
+    env.deps.transcribe = async () => 'Work this out. Check London weather.';
+    let checkStarted!: (signal: AbortSignal) => void;
+    const checking = new Promise<AbortSignal>(resolve => { checkStarted = resolve; });
+    const runWeather = vi.fn(async (_args, signal: AbortSignal) => {
+      checkStarted(signal);
+      return new Promise<string>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    });
+    const runSearch = vi.fn();
+    env.deps.serverTools = [
+      { spec: { type: 'function', function: { name: 'get_weather', description: 'Weather', parameters: {} } }, timeoutMs: 1000, run: runWeather },
+      { spec: { type: 'function', function: { name: 'web_search', description: 'Search', parameters: {} } }, timeoutMs: 1000, run: runSearch },
+    ];
+    env.deps.assistantChat = async function* () {
+      yield { type: 'tool_calls', calls: [
+        { name: 'get_weather', id: 'weather', arguments: '{}' },
+        { name: 'web_search', id: 'search', arguments: '{}' },
+      ] };
+    };
+    const session = new Session(env.socket, env.deps, 'assistant-abort');
+    await session.handleText(hello);
+    await startListening(session);
+    utter(session, env);
+    const signal = await checking;
+    await session.handleText(JSON.stringify({ type: 'abort', reason: 'wake_word_detected' }));
+    await session.drain();
+
+    expect(signal.aborted).toBe(true);
+    expect(runSearch).not.toHaveBeenCalled();
+    expect(env.sent.filter(message => message.state === 'sentence_start').map(message => message.text)).toEqual(['I’ll work through that.']);
+    expect(env.sent.at(-1)).toMatchObject({ type: 'tts', state: 'stop' });
+  });
+});
+
 describe('Spoken map directions', () => {
   it('asks for an explicit starting point, shows a short card, and hands the route to the paired app', async () => {
     const env = makeEnv();
@@ -739,6 +895,31 @@ describe('Session robot tools', () => {
   }
   const toolCalls = (calls: any[]) => ({ type: 'tool_calls' as const, calls });
   const sentences = (env: ReturnType<typeof makeEnv>) => env.sent.filter(m => m.type === 'tts' && m.state === 'sentence_start').map(m => m.text);
+
+  it('offers device readings, and refuses device actions requested by the assistant model', async () => {
+    const env = makeEnv();
+    const climate = 'self.robot.get_indoor_climate';
+    env.deps.transcribe = async () => 'Work this out. Compare the room temperature to 20 degrees.';
+    env.deps.assistantChat = async function* (messages, _signal, tools) {
+      expect(tools?.map(tool => tool.function.name)).toEqual([climate]);
+      if (!messages.some(message => message.role === 'tool')) {
+        yield toolCalls([{ id: 'sensor', name: climate, arguments: '{}' },
+          { id: 'move', name: headTool.name, arguments: '{"yaw":20}' }]);
+      } else {
+        expect(messages.at(-2)?.content).toBe('Room temperature is 18 degrees Celsius.');
+        expect(messages.at(-1)?.content).toMatch(/^Error:/);
+        yield 'The room is two degrees cooler.';
+      }
+    };
+    const deviceCall = vi.fn(() => ({ result: { content: [{ type: 'text', text: 'Room temperature is 18 degrees Celsius.' }] } }));
+    const session = new Session(env.socket, env.deps, 'assistant-climate');
+    await withTools(env, session, deviceCall, [{ name: climate, description: 'Measure the room', inputSchema: {} }]);
+    utter(session, env);
+    await session.drain();
+    expect(deviceCall).toHaveBeenCalledOnce();
+    expect(deviceCall).toHaveBeenCalledWith(climate, {});
+    expect(sentences(env)).toContain('The room is two degrees cooler.');
+  });
 
   it.each([['Set a 20-second timer', 1], ['Please don’t set a timer', 0], ['What timers are running?', 0]])(
     'gates the local countdown tool and starts it at most once for %j', async (request, expectedCalls) => {

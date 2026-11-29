@@ -29,6 +29,15 @@ describe('loadConfig', () => {
     expect(c.toolTimeoutMs).toEqual({ camera: 25000, other: 8000 });
     expect(c.idleCloseMs).toBe(60000);
     expect(c.fallbackLlm).toBeUndefined();
+    expect(c.assistantLlm).toBeUndefined();
+  });
+
+  it('configures an optional assistant model separately from the active voice model', () => {
+    const c = loadConfig({ ...base, ASSISTANT_LLM_PROTOCOL: 'anthropic', ASSISTANT_LLM_MODEL: 'example-model',
+      ASSISTANT_LLM_API_KEY: 'separate-key', ASSISTANT_LLM_MAX_TOKENS: '1000' });
+    expect(c.assistantLlm).toEqual({ protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1',
+      apiKey: 'separate-key', model: 'example-model', maxTokens: 1000, reasoningEffort: 'none' });
+    expect(c.llm).toMatchObject({ model: 'openai/gpt-oss-20b', apiKey: 'k', maxTokens: 400 });
   });
   it('uses the trial key only for chat when direct Claude is enabled', () => {
     const c = loadConfig({ ...base, SAOIRSE_ANTHROPIC_API_KEY: 'a', LLM_FALLBACK_API_KEY: 'd' });

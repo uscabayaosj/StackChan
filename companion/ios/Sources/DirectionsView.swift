@@ -80,6 +80,56 @@ struct LatestDirectionsView: View {
     }
 }
 
+struct NotifiedDirectionsView: View {
+    let device: CompanionState
+    let routeID: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var route: CompanionRoute?
+    @State private var problem: String?
+    @State private var retry = 0
+
+    var body: some View {
+        Group {
+            if let route {
+                RouteSheet(route: route)
+            } else {
+                NavigationStack {
+                    VStack(spacing: 12) {
+                        if let problem {
+                            Text(problem).multilineTextAlignment(.center)
+                            if device.client != nil { Button("Try again") { retry += 1 } }
+                        } else {
+                            ProgressView("Opening directions…")
+                        }
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .saoirseCanvas()
+                    .navigationTitle("Latest directions")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+                }
+            }
+        }
+        .task(id: retry) {
+            guard let client = device.client else { problem = "Pair Saoirse to see her directions."; return }
+            problem = nil
+            do {
+                let response: DirectionsResponse = try await client.get("directions")
+                try Task.checkCancellation()
+                guard device.client == client else { problem = "The Saoirse pairing changed."; return }
+                guard let latest = response.route, latest.id == routeID, latest.expiresAt > .now else {
+                    problem = "This route has expired or was replaced. Check Latest Directions on the Saoirse tab."
+                    return
+                }
+                route = latest
+            } catch {
+                if !Task.isCancelled { problem = error.localizedDescription }
+            }
+        }
+    }
+}
+
 private extension RoutePoint {
     var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
 }

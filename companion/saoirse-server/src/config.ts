@@ -21,6 +21,7 @@ export interface Config {
   speechGain?: number;
   llm: LlmConfig;
   fallbackLlm?: LlmConfig;
+  assistantLlm?: LlmConfig;
   elevenlabs: { apiKey: string; voiceId: string; ttsModel: string; sttModel: string };
   deviceToken: string;
   /** Shared secret the robot appends to CONFIG_OTA_URL as `?k=`; empty disables the check (and warns). */
@@ -108,6 +109,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (env.VERCEL && !otaSecret) throw new Error('OTA_SECRET must be set on Vercel (/api/ota hands out the WebSocket token); flash the robot with CONFIG_OTA_URL ...?k=<secret> first');
   // Locally an empty token means "auth off"; a public deployment must never run open.
   if (env.VERCEL && !deviceToken) throw new Error('SAOIRSE_DEVICE_TOKEN must be set on Vercel (an empty token would leave /api/ws open)');
+  const assistantModel = env.ASSISTANT_LLM_MODEL?.trim();
+  const assistantProtocol = env.ASSISTANT_LLM_PROTOCOL?.trim().toLowerCase();
+  if (assistantModel && assistantProtocol && assistantProtocol !== 'anthropic' && assistantProtocol !== 'openai') {
+    throw new Error('ASSISTANT_LLM_PROTOCOL must be anthropic or openai');
+  }
   const calendarName = env.ICLOUD_CALENDAR_NAME?.trim();
   if (calendarName && (!deviceToken || !otaSecret)) {
     throw new Error('iCloud Calendar requires SAOIRSE_DEVICE_TOKEN and OTA_SECRET');
@@ -140,6 +146,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
           reasoningEffort: effort(env, 'LLM_FALLBACK_REASONING_EFFORT', 'none'),
         }
       : undefined,
+    assistantLlm: assistantModel ? {
+      protocol: assistantProtocol === 'anthropic' ? 'anthropic' : undefined,
+      baseUrl: env.ASSISTANT_LLM_BASE_URL?.trim() || (assistantProtocol === 'anthropic'
+        ? 'https://api.anthropic.com/v1' : 'https://openrouter.ai/api/v1'),
+      apiKey: req(env, 'ASSISTANT_LLM_API_KEY'),
+      model: assistantModel,
+      maxTokens: num(env, 'ASSISTANT_LLM_MAX_TOKENS', 850),
+      reasoningEffort: effort(env, 'ASSISTANT_LLM_REASONING_EFFORT', 'none'),
+    } : undefined,
     elevenlabs: {
       apiKey: req(env, 'ELEVENLABS_API_KEY'),
       voiceId: req(env, 'ELEVENLABS_VOICE_ID'),

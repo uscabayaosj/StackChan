@@ -1,5 +1,28 @@
 import Foundation
 
+struct RouteNotice: Identifiable, Sendable {
+    let id = UUID()
+    let routeID: String
+
+    init?(userInfo: [AnyHashable: Any]) {
+        guard userInfo["kind"] as? String == "directions",
+              let routeID = userInfo["routeId"] as? String, UUID(uuidString: routeID) != nil else { return nil }
+        self.routeID = routeID
+    }
+}
+
+struct RouteArrivals {
+    private var seeded = false
+    private var lastRouteID: String?
+
+    mutating func receive(_ routeID: String?) -> String? {
+        defer { seeded = true }
+        guard let routeID, routeID != lastRouteID else { return nil }
+        lastRouteID = routeID
+        return seeded ? routeID : nil
+    }
+}
+
 struct DirectionsResponse: Decodable {
     let route: CompanionRoute?
 }

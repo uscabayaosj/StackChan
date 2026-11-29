@@ -29,6 +29,18 @@ The relay is the Saoirse AI server from StackChan revision `88f806ee` with the c
 
    Set `PUBLIC_WS_URL=wss://saoirse.example.com/api/ws` on the relay. Keep access logs from recording the query string of `/api/ota`, which contains the OTA secret. The app uses `https://saoirse.example.com` and the **companion token**.
 
+## Assistant mode
+
+Say “Work this out” and give Saoirse a task with several parts. For example, “Work this out. Will I need an umbrella in central London, and what are the walking directions from Waterloo to Borough Market?” She acknowledges the task, checks the requested tools and speaks a combined answer. A successful route also appears in the iPhone app. You can say “Assistant mode” first and give the task when she asks.
+
+Assistant mode uses the active voice model by default. Configure `ASSISTANT_LLM_MODEL` and `ASSISTANT_LLM_API_KEY` on the relay to choose a dedicated model with tool calling. Use `ASSISTANT_LLM_PROTOCOL=anthropic` for Anthropic’s native API, or set `ASSISTANT_LLM_BASE_URL` to your OpenAI-compatible endpoint. Use ordinary voice commands for timers, device controls and calendar changes.
+
+## Route alerts
+
+In the iPhone companion, open **Settings → Notifications**, enable **Route alerts**, and allow alerts when iOS asks. Tap a new route alert to open the directions Saoirse sent. The alert contains no destination or route details.
+
+For Lock Screen delivery, enable Push Notifications for the companion’s App ID and sign with a provisioning profile that includes `aps-environment`. Apply the notification table in [companion-schema.sql](saoirse-server/companion-schema.sql) and grant the relay role access to that table. Store `SAOIRSE_APNS_TEAM_ID`, `SAOIRSE_APNS_SANDBOX_KEY_ID`, and `SAOIRSE_APNS_SANDBOX_PRIVATE_KEY` as Vercel secrets for a development-signed build. Set `SAOIRSE_PUSH_ENTITLEMENTS=SaoirsePush.entitlements` and `SAOIRSE_APNS_ENVIRONMENT=development` when signing that build. For distribution, use a production APNs key in `SAOIRSE_APNS_PRODUCTION_KEY_ID` and `SAOIRSE_APNS_PRODUCTION_PRIVATE_KEY` and sign with `SAOIRSE_APNS_ENVIRONMENT=production`. The app can show alerts while open when push delivery is unavailable.
+
 ## Prepare Saoirse
 
 Build the [firmware patch](firmware/saoirse-companion.patch) against the StackChan `saoirse` branch at revision `88f806ee` with ESP-IDF 5.5.4. Use a clean copy. The firmware dependency setup applies the baseline Xiaozhi patch first.
@@ -44,7 +56,13 @@ patch --dry-run -p1 < /path/to/saoirse-plush-face.patch
 patch -p1 < /path/to/saoirse-plush-face.patch
 patch --dry-run -p1 < /path/to/saoirse-env-iii.patch
 patch -p1 < /path/to/saoirse-env-iii.patch
+patch --dry-run -p1 < /path/to/saoirse-card-theme.patch
+patch -p1 < /path/to/saoirse-card-theme.patch
+patch --dry-run -p1 < /path/to/saoirse-shutdown.patch
+patch -p1 < /path/to/saoirse-shutdown.patch
 cp /path/to/plush-face/saoirse_plush.bin main/assets/
+cp /path/to/plush-face/saoirse_card_portrait.rgb565 main/assets/
+cp /path/to/plush-face/saoirse_goodbye.s16 main/assets/
 cp /path/to/plush-face/saoirse_giggle.ogg main/assets/sfx/
 idf.py reconfigure build
 ```
@@ -58,6 +76,10 @@ Firmware 1.6.26 adds a reaction to a stroke or a hand resting on the head. In AI
 Firmware 1.6.27 uses the standby gaze animation to look left, right and up. In Listening, the eyes open wider and hold a forward gaze as speaker tracking aims the head. In Speaking, a smile in the eyes follows the playback emphasis. Blinks are shorter and less frequent. The sleepy expression keeps the eyes partly open, and the giggle uses one brief eye squeeze.
 
 Firmware 1.6.28 supports the [M5Stack Unit ENV III](https://docs.m5stack.com/en/unit/Unit_ENV-III) on the red **Port A** connector. Ask “Read the ENV III sensor” for current room temperature, relative humidity and local air pressure. Saoirse checks the connection on startup and measures again on each request. General room temperature and humidity requests can fall back to a configured Xiaomi Bluetooth thermometer when the wired unit is unavailable. An explicit ENV III request uses only the wired unit.
+
+Firmware 1.6.29 gives weather, transit, directions, definitions, calendar, reminders, timers and room climate a shared display style. The cards use Saoirse’s plush portrait, a cream body and a cocoa header. Live sensor requests use the same fresh readings on the display and in the spoken answer. The portrait is embedded as a small RGB565 asset. To regenerate it from the companion’s approved portrait, run `python3 companion/firmware/plush-face/render_card_portrait.py /path/to/saoirse_card_portrait.rgb565` with Pillow installed.
+
+Firmware 1.6.30 adds Saoirse’s goodbye to the side power button and automatic idle shutdown. Hold the power button next to USB-C until the farewell starts, then release it. Saoirse smiles, speaks “bye-bye” as the headset and side lights pulse blue, then closes her eyes and fades to black. The 24 kHz mono farewell is embedded in the app and plays offline. The firmware then asks the AXP2101 to power off.
 
 To regenerate the sprites from the approved [source poses](firmware/plush-face/source.png), run `python3 companion/firmware/plush-face/render.py /path/to/output` with Pillow installed. Copy `saoirse_plush.bin` to `firmware/main/assets/` and `plush_frames.h` to `firmware/main/stackchan/avatar/skins/saoirse/`. To regenerate the embedded giggle, run `python3 companion/firmware/plush-face/render_giggle.py /path/to/saoirse_giggle.ogg` with FFmpeg and libopus installed.
 

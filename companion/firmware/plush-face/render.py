@@ -224,6 +224,8 @@ def render(atlas):
         ("GiggleMouth", MOUTH, masked_tile(base, speaking, MOUTH, 7)),
         ("PetBlush", CHEEK, rose),
         ("PetHeart", HEART, love),
+        ("FarewellLeftGlow", (24, 73, 93, 170), reply_pose(glow(base, 53, 121, 26, 42, 1))),
+        ("FarewellRightGlow", (227, 73, 296, 170), reply_pose(glow(base, 267, 121, 26, 42, 1))),
     ]
 
 

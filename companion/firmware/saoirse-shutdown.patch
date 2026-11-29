@@ -1,0 +1,676 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,7 +2,7 @@
+ # CMakeLists in this exact order for cmake to work correctly
+ cmake_minimum_required(VERSION 3.16)
+ 
+-set(PROJECT_VER "1.6.29")
++set(PROJECT_VER "1.6.30")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -329,6 +329,8 @@
+     target_add_binary_data(${COMPONENT_LIB} "assets/saoirse_card_portrait.rgb565" BINARY)
+ endif()
+ 
++target_add_binary_data(${COMPONENT_LIB} "assets/saoirse_goodbye.s16" BINARY)
++
+ # Use target_compile_definitions to define BOARD_TYPE, BOARD_NAME
+ # If BOARD_NAME is empty, use BOARD_TYPE
+ if(NOT BOARD_NAME)
+--- a/main/hal/hal.cpp
++++ b/main/hal/hal.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "hal.h"
++#include "board/hal_bridge.h"
+ #include "xiaomi_sensor.h"
+ #include <memory>
+ #include <mooncake_log.h>
+@@ -44,6 +45,7 @@
+     imu_init();
+     servo_init();
+     lvgl_init();
++    hal_bridge::board_arm_shutdown();
+     startCompanionRelay();
+ }
+ 
+@@ -135,7 +137,6 @@
+ /* -------------------------------------------------------------------------- */
+ /*                                   Xiaozhi                                  */
+ /* -------------------------------------------------------------------------- */
+-#include "board/hal_bridge.h"
+ #include "face_centering.h"
+ #include "board/stackchan_display.h"
+ #include <board.h>
+@@ -257,7 +258,6 @@
+ /* -------------------------------------------------------------------------- */
+ /*                                   Display                                  */
+ /* -------------------------------------------------------------------------- */
+-#include "board/hal_bridge.h"
+ #include "face_centering.h"
+ 
+ void Hal::lvglLock()
+@@ -293,7 +293,6 @@
+ /* -------------------------------------------------------------------------- */
+ /*                                    Lvgl                                    */
+ /* -------------------------------------------------------------------------- */
+-#include "board/hal_bridge.h"
+ #include "face_centering.h"
+ #include <stackchan/stackchan.h>
+ 
+--- a/main/hal/board/hal_bridge.h
++++ b/main/hal/board/hal_bridge.h
+@@ -47,6 +47,7 @@
+ lv_disp_t* display_get_lvgl_display();
+ 
+ void xiaozhi_board_init();
++void board_arm_shutdown();
+ void start_xiaozhi_app();
+ bool is_xiaozhi_ready();
+ bool is_xiaozhi_idle();
+--- a/main/hal/board/stackchan.cc
++++ b/main/hal/board/stackchan.cc
+@@ -2,6 +2,7 @@
+ #include "cores3_audio_codec.h"
+ #include "display/lcd_display.h"
+ #include "stackchan_display.h"
++#include "shutdown_sequence.h"
+ #include "application.h"
+ #include "config.h"
+ #include "power_save_timer.h"
+@@ -163,6 +164,31 @@
+         return true;
+     }
+ 
++    esp_err_t EnablePowerKeyLongPress()
++    {
++        uint8_t enabled = 0;
++        const auto read = TryReadRegs(0x41, &enabled, 1, kPowerKeyTimeoutMs);
++        if (read != ESP_OK) return read;
++        // Clear a latched press from power-on before accepting new requests.
++        const uint8_t acknowledge[] = {0x49, kLongPress};
++        const auto cleared = i2c_master_transmit(i2c_device_, acknowledge, sizeof(acknowledge), kPowerKeyTimeoutMs);
++        if (cleared != ESP_OK) return cleared;
++        const uint8_t mask[] = {0x41, static_cast<uint8_t>(enabled | kLongPress)};
++        return i2c_master_transmit(i2c_device_, mask, sizeof(mask), kPowerKeyTimeoutMs);
++    }
++
++    bool TakePowerKeyLongPress()
++    {
++        uint8_t status = 0;
++        if (TryReadRegs(0x49, &status, 1, kPowerKeyTimeoutMs) != ESP_OK || !(status & kLongPress)) return false;
++        const uint8_t acknowledge[] = {0x49, kLongPress};  // Write one to clear this bit only.
++        return i2c_master_transmit(i2c_device_, acknowledge, sizeof(acknowledge), kPowerKeyTimeoutMs) == ESP_OK;
++    }
++
++    static constexpr uint8_t kLongPress = 1 << 2;
++    // The 100 Hz FreeRTOS build has 10 ms ticks. Leave time for the I2C interrupt.
++    static constexpr int kPowerKeyTimeoutMs = 30;
++
+     esp_err_t TryReadPowerStatus(bool& has_external_power, bool& charging, bool& discharging)
+     {
+         uint8_t power_status = 0;
+@@ -399,6 +425,39 @@
+     int64_t last_power_error_log_ms_          = 0;
+     uint32_t consecutive_power_read_failures_ = 0;
+ 
++    std::atomic_bool shutdown_ready_{false};
++    std::atomic_bool shutdown_requested_{false};
++    bool power_key_enabled_ = false;
++    int64_t power_key_armed_us_ = 0;
++    int64_t next_power_key_poll_us_ = 0;
++
++    void RequestShutdown(const char* reason)
++    {
++        if (!shutdown_ready_.load() || shutdown_requested_.exchange(true)) return;
++        ESP_LOGI("SaoirseShutdown", "Requested by %s", reason);
++        if (xTaskCreate([](void* context) {
++                auto* board = static_cast<M5StackCoreS3Board*>(context);
++                auto* codec = static_cast<CoreS3AudioCodec*>(board->GetAudioCodec());
++                saoirse_shutdown::Run(*codec, *board->GetBacklight());
++                ESP_LOGI("SaoirseShutdown", "Power off");
++                board->pmic_->PowerOff();
++                vTaskDelete(nullptr);
++            }, "shutdown", 6144, this, 4, nullptr) != pdPASS) {
++            // Power off even if there is too little memory to start the effect.
++            ESP_LOGW("SaoirseShutdown", "Task unavailable, powering off");
++            pmic_->PowerOff();
++        }
++    }
++
++    void PollPowerKey()
++    {
++        if (!shutdown_ready_.load() || !power_key_enabled_ || shutdown_requested_.load()) return;
++        const int64_t now = esp_timer_get_time();
++        if (now < next_power_key_poll_us_) return;
++        next_power_key_poll_us_ = now + 80000;
++        if (pmic_->TakePowerKeyLongPress() && now >= power_key_armed_us_) RequestShutdown("power button");
++    }
++
+     bool ShouldEnablePowerSave(bool has_external_power, bool is_discharging) const
+     {
+         return is_discharging || (has_external_power && xiaozhi_config_.allowShutdownWhenCharging);
+@@ -498,7 +557,7 @@
+             GetDisplay()->SetPowerSaveMode(false);
+             GetBacklight()->RestoreBrightness();
+         });
+-        power_save_timer_->OnShutdownRequest([this]() { pmic_->PowerOff(); });
++        power_save_timer_->OnShutdownRequest([this]() { RequestShutdown("idle timer"); });
+         RefreshPowerState();
+     }
+ 
+@@ -582,6 +641,7 @@
+                     M5StackCoreS3Board* board = (M5StackCoreS3Board*)arg;
+                     board->PollTouchpad();
+                     board->PollPowerSaveState();
++                    board->PollPowerKey();
+                 },
+             .arg                   = this,
+             .dispatch_method       = ESP_TIMER_TASK,
+@@ -721,6 +781,19 @@
+         GetBacklight()->RestoreBrightness();
+     }
+ 
++    void ArmShutdown()
++    {
++        const esp_err_t result = pmic_->EnablePowerKeyLongPress();
++        power_key_enabled_ = result == ESP_OK;
++        power_key_armed_us_ = esp_timer_get_time() + 1200000;
++        shutdown_ready_.store(true);
++        if (power_key_enabled_) {
++            ESP_LOGI("SaoirseShutdown", "Power button armed");
++        } else {
++            ESP_LOGW("SaoirseShutdown", "Power button unavailable (%s)", esp_err_to_name(result));
++        }
++    }
++
+     // All fallback paths (no saved SSID, timeout, explicit reconfiguration) use
+     // the same BLE App setup flow. Never start the upstream configuration AP.
+     void StartWifiConfigMode() override
+@@ -788,6 +861,11 @@
+ };
+ 
+ DECLARE_BOARD(M5StackCoreS3Board);
++
++void hal_bridge::board_arm_shutdown()
++{
++    static_cast<M5StackCoreS3Board&>(Board::GetInstance()).ArmShutdown();
++}
+ 
+ i2c_master_bus_handle_t hal_bridge::board_get_i2c_bus()
+ {
+--- a/main/hal/board/stackchan_display.cc
++++ b/main/hal/board/stackchan_display.cc
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "stackchan_display.h"
++#include "shutdown_sequence.h"
+ #include "cores3_audio_codec.h"
+ #include <board.h>
+ #include <esp_log.h>
+@@ -698,6 +699,7 @@
+ 
+ void StackChanAvatarDisplay::ApplyStateLight()
+ {
++    if (saoirse_shutdown::Active()) return;
+     auto& stackchan = GetStackChan();
+     // A running happy flash owns the bars; its onDone applies the latest state colour.
+     if (neon_flash_modifier_id_ >= 0 && stackchan.getModifier(neon_flash_modifier_id_)) {
+@@ -714,6 +716,7 @@
+ // A happy emotion flashes the bars pink, gold, mint, pink, then returns to the state colour.
+ void StackChanAvatarDisplay::StartHappyFlash()
+ {
++    if (saoirse_shutdown::Active()) return;
+     auto& stackchan = GetStackChan();
+     if (neon_flash_modifier_id_ >= 0 && stackchan.getModifier(neon_flash_modifier_id_)) {
+         stackchan.removeModifier(neon_flash_modifier_id_);
+--- a/main/hal/board/cores3_audio_codec.cc
++++ b/main/hal/board/cores3_audio_codec.cc
+@@ -229,7 +229,7 @@
+ 
+ void CoreS3AudioCodec::EnableOutput(bool enable) {
+     std::lock_guard<std::mutex> lock(volume_mutex_);
+-    if (enable == output_enabled_) {
++    if ((!enable && shutdown_output_.load()) || enable == output_enabled_) {
+         return;
+     }
+     if (enable) {
+@@ -298,6 +298,22 @@
+ }
+ 
+ int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
++    if (shutdown_output_.load()) return samples;
++    std::lock_guard<std::mutex> lock(speaker_mutex_);
++    if (shutdown_output_.load()) return samples;
++    return WriteSamples(data, samples);
++}
++
++int CoreS3AudioCodec::PlayShutdownAudio(const int16_t* data, int samples, std::atomic<uint32_t>& started_ms) {
++    shutdown_output_.store(true);
++    if (CurrentVolume() < 0) Start();  // The launcher may not have opened the codec yet.
++    std::lock_guard<std::mutex> lock(speaker_mutex_);
++    EnableOutput(true);
++    started_ms.store(static_cast<uint32_t>(esp_timer_get_time() / 1000));
++    return WriteSamples(data, samples);
++}
++
++int CoreS3AudioCodec::WriteSamples(const int16_t* data, int samples) {
+     if (output_enabled_) {
+         if (samples > 0) {
+             int magnitude = 0;
+--- a/main/hal/board/cores3_audio_codec.h
++++ b/main/hal/board/cores3_audio_codec.h
+@@ -22,6 +22,8 @@
+     esp_codec_dev_handle_t output_dev_ = nullptr;
+     esp_codec_dev_handle_t input_dev_ = nullptr;
+     std::mutex volume_mutex_;
++    std::mutex speaker_mutex_;
++    std::atomic_bool shutdown_output_{false};
+     inline static std::atomic<int> current_volume_{-1};
+     std::atomic<uint32_t> last_voiced_output_ms_{0};
+     std::atomic<int> playback_level_{0};
+@@ -35,6 +37,7 @@
+ 
+     virtual int Read(int16_t* dest, int samples) override;
+     virtual int Write(const int16_t* data, int samples) override;
++    int WriteSamples(const int16_t* data, int samples);
+ 
+ public:
+     CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rate, int output_sample_rate,
+@@ -46,6 +49,8 @@
+     int PlaybackLevel() const { return playback_level_.load(std::memory_order_relaxed); }
+     static int CurrentVolume() { return current_volume_.load(std::memory_order_relaxed); }
+ 
++    // Takes exclusive ownership of the speaker until the board powers off.
++    int PlayShutdownAudio(const int16_t* data, int samples, std::atomic<uint32_t>& started_ms);
+     void Start() override;
+     virtual void SetOutputVolume(int volume) override;
+     virtual void EnableInput(bool enable) override;
+--- a/main/stackchan/avatar/skins/saoirse/saoirse.cpp
++++ b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+@@ -348,6 +348,46 @@
+ 
+     bool ready() const { return _layer != nullptr; }
+ 
++    void farewell(SaoirseAvatar::FarewellPose pose, int mouth_opening, uint8_t glow)
++    {
++        using namespace plush;
++        if (!_layer) return;
++        if (!_left_glow.widget) {
++            lv_timer_pause(_timer);
++            lv_obj_add_flag(_status, LV_OBJ_FLAG_HIDDEN);
++            makeSlot(_left_glow, FarewellLeftGlow);
++            makeSlot(_right_glow, FarewellRightGlow);
++        }
++
++        const bool speaking = pose == SaoirseAvatar::FarewellPose::Speaking;
++        Frame eyes = HappyEyes;
++        Frame mouth = Smile;
++        Frame mic = Hidden;
++        if (speaking) {
++            static constexpr Frame mouths[] = {ClosedMouth, SmallMouth, OpenMouth};
++            static constexpr Frame lights[] = {LowMic, MediumMic, BrightMic};
++            eyes = mouth_opening > 0 ? ReplySmileEyes : ReplyEyes;
++            mouth = mouths[mouth_opening];
++            mic = lights[mouth_opening];
++        } else if (pose == SaoirseAvatar::FarewellPose::SoftSmile) {
++            eyes = SoftEyes;
++        } else if (pose == SaoirseAvatar::FarewellPose::EyesClosed) {
++            eyes = Blink;
++        }
++
++        show(_head, speaking ? ThinkingHead : Hidden);
++        show(_eyes, eyes);
++        show(_mouth, mouth);
++        show(_mic, mic);
++        show(_left_glow, glow ? FarewellLeftGlow : Hidden);
++        show(_right_glow, glow ? FarewellRightGlow : Hidden);
++        if (_farewell_glow != glow) {
++            _farewell_glow = glow;
++            lv_obj_set_style_image_opa(_left_glow.widget, glow, 0);
++            lv_obj_set_style_image_opa(_right_glow.widget, glow, 0);
++        }
++    }
++
+     void reactToPet()
+     {
+         if (_avatar.isModifyLocked() || (_pet_started && lv_tick_elaps(_pet_since) < kPetCooldownMs)) return;
+@@ -377,19 +417,27 @@
+ #ifdef CONFIG_STACKCHAN_SKIN_SAOIRSE
+     bool loadPixels()
+     {
+-        _pixels.reset(static_cast<uint8_t*>(heap_caps_aligned_alloc(16, plush::kPixelBytes,
+-                                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+-        auto decoder = std::unique_ptr<tinfl_decompressor>(new (std::nothrow) tinfl_decompressor);
+-        if (!_pixels || !decoder) return false;
+-
+-        // Expand once into PSRAM. The display switches tiles without allocating or decoding during replies.
+-        tinfl_init(decoder.get());
+-        size_t input_size = saoirse_plush_end - saoirse_plush_start;
+-        size_t output_size = plush::kPixelBytes;
+-        const auto result = tinfl_decompress(decoder.get(), saoirse_plush_start, &input_size,
+-                                              _pixels.get(), _pixels.get(), &output_size,
+-                                              TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+-        if (result != TINFL_STATUS_DONE || output_size != plush::kPixelBytes) return false;
++        // All users of the sprite pack are created under the LVGL lock. A
++        // shutdown overlay can reuse the active avatar's decoded PSRAM pixels.
++        static std::weak_ptr<uint8_t> cached_pixels;
++        _pixels = cached_pixels.lock();
++        if (!_pixels) {
++            auto pixels = std::unique_ptr<uint8_t, decltype(&heap_caps_free)>(
++                static_cast<uint8_t*>(heap_caps_aligned_alloc(16, plush::kPixelBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
++                heap_caps_free);
++            auto decoder = std::unique_ptr<tinfl_decompressor>(new (std::nothrow) tinfl_decompressor);
++            if (!pixels || !decoder) return false;
++
++            tinfl_init(decoder.get());
++            size_t input_size = saoirse_plush_end - saoirse_plush_start;
++            size_t output_size = plush::kPixelBytes;
++            const auto result = tinfl_decompress(decoder.get(), saoirse_plush_start, &input_size,
++                                                 pixels.get(), pixels.get(), &output_size,
++                                                 TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
++            if (result != TINFL_STATUS_DONE || output_size != plush::kPixelBytes) return false;
++            _pixels = std::move(pixels);
++            cached_pixels = _pixels;
++        }
+ 
+         for (size_t i = 0; i < _images.size(); ++i) {
+             const auto& tile = plush::kTiles[i];
+@@ -549,12 +597,14 @@
+     }
+ 
+     SaoirseAvatar& _avatar;
+-    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> _pixels{nullptr, heap_caps_free};
++    std::shared_ptr<uint8_t> _pixels;
+     std::array<lv_image_dsc_t, plush::FrameCount> _images{};
+     lv_obj_t* _layer = nullptr;
+     lv_obj_t* _status = nullptr;
+     lv_timer_t* _timer = nullptr;
+     ImageSlot _head, _eyes, _mouth, _mic;
++    ImageSlot _left_glow, _right_glow;
++    uint8_t _farewell_glow = 0;
+     ImageSlot _left_cheek, _right_cheek, _heart;
+     uint32_t _pet_since = 0;
+     bool _pet_started = false;
+@@ -564,6 +614,16 @@
+ };
+ 
+ SaoirseAvatar::SaoirseAvatar() = default;
++
++void SaoirseAvatar::setFarewellPose(FarewellPose pose, int mouth_opening, uint8_t glow)
++{
++    if (_plush_face) {
++        _plush_face->farewell(pose, mouth_opening, glow);
++    } else {
++        setEmotion(pose == FarewellPose::EyesClosed ? Emotion::Sleepy : Emotion::Happy);
++        mouth().setWeight(mouth_opening * 45);
++    }
++}
+ 
+ bool SaoirseAvatar::playPetReaction()
+ {
+--- a/main/stackchan/avatar/skins/saoirse/saoirse.h
++++ b/main/stackchan/avatar/skins/saoirse/saoirse.h
+@@ -99,6 +99,8 @@
+ 
+ class SaoirseAvatar : public Avatar {
+ public:
++    enum class FarewellPose { Smile, Speaking, SoftSmile, EyesClosed };
++    void setFarewellPose(FarewellPose pose, int mouth_opening, uint8_t glow);
+     SaoirseAvatar();
+     uint32_t playPhotoShutter() override;
+     bool playPetReaction() override;
+--- a/main/stackchan/avatar/skins/saoirse/plush_frames.h
++++ b/main/stackchan/avatar/skins/saoirse/plush_frames.h
+@@ -35,6 +35,8 @@
+     GiggleMouth,
+     PetBlush,
+     PetHeart,
++    FarewellLeftGlow,
++    FarewellRightGlow,
+     FrameCount,
+ };
+ 
+@@ -72,8 +74,10 @@
+     {140, 116, 40, 30, 531168, false},  // GiggleMouth
+     {92, 116, 44, 32, 533568, true},  // PetBlush
+     {260, 50, 48, 48, 537792, true},  // PetHeart
++    {24, 73, 69, 97, 544704, false},  // FarewellLeftGlow
++    {227, 73, 69, 97, 558096, false},  // FarewellRightGlow
+ };
+-inline constexpr size_t kPixelBytes = 544704;
++inline constexpr size_t kPixelBytes = 571488;
+ 
+ inline constexpr uint32_t kGiggleAudioMs = 1020;
+ inline constexpr uint32_t kFrameMs = 66;
+--- /dev/null
++++ b/main/hal/board/shutdown_sequence.cc
+@@ -0,0 +1,209 @@
++#include "shutdown_sequence.h"
++
++#include "config.h"
++#include "cores3_audio_codec.h"
++#include <algorithm>
++#include <atomic>
++#include <backlight.h>
++#include <cstdlib>
++#include <new>
++#include <esp_log.h>
++#include <esp_lvgl_port.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <stackchan/avatar/skins/saoirse/saoirse.h>
++#include <stackchan/stackchan.h>
++
++extern const int16_t goodbye_start[] asm("_binary_saoirse_goodbye_s16_start");
++extern const uint8_t goodbye_end[] asm("_binary_saoirse_goodbye_s16_end");
++
++namespace saoirse_shutdown {
++namespace {
++
++using Avatar = stackchan::avatar::SaoirseAvatar;
++using Pose = Avatar::FarewellPose;
++constexpr char tag[] = "SaoirseShutdown";
++constexpr int samples_per_ms = 24;
++constexpr uint32_t intro_ms = 160;
++constexpr uint32_t resting_ms = 260;
++constexpr uint32_t closed_ms = 140;
++constexpr uint32_t fade_ms = 300;
++constexpr uint32_t max_ms = 2380;
++static_assert(AUDIO_OUTPUT_SAMPLE_RATE == samples_per_ms * 1000);
++
++std::atomic_bool active{false};
++std::atomic<uint32_t> audio_start_ms{0};
++std::atomic<uint32_t> audio_end_ms{0};
++
++uint32_t now_ms()
++{
++    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
++}
++
++int clip_samples()
++{
++    return (reinterpret_cast<uintptr_t>(goodbye_end) - reinterpret_cast<uintptr_t>(goodbye_start)) / sizeof(int16_t);
++}
++
++int mouth_opening(uint32_t age)
++{
++    const int first = static_cast<int>(age) * samples_per_ms;
++    const int last = std::min(clip_samples(), first + 32 * samples_per_ms);
++    int magnitude = 0;
++    int count = 0;
++    for (int i = first; i < last; i += 12) {
++        magnitude += std::abs(static_cast<int>(goodbye_start[i]));
++        ++count;
++    }
++    const int level = count ? magnitude / count : 0;
++    return level >= 2600 ? 2 : level >= 400 ? 1 : 0;
++}
++
++int pulse(int age, int start, int peak, int end)
++{
++    if (age <= start || age >= end) return 0;
++    const int rise = age <= peak ? (age - start) * 255 / (peak - start) : (end - age) * 255 / (end - peak);
++    return rise * rise * (765 - 2 * rise) / (255 * 255);
++}
++
++void set_lights(int glow)
++{
++    auto& robot = GetStackChan();
++    const auto red = static_cast<uint8_t>(12 * glow / 255);
++    const auto green = static_cast<uint8_t>(92 * glow / 255);
++    const auto blue = static_cast<uint8_t>(165 * glow / 255);
++    robot.leftNeonLight().setColor(red, green, blue);
++    robot.rightNeonLight().setColor(red, green, blue);
++}
++
++struct DisplayGuard {
++    explicit DisplayGuard(int timeout_ms) : locked(lvgl_port_lock(timeout_ms)) {}
++    ~DisplayGuard() { if (locked) lvgl_port_unlock(); }
++    const bool locked;
++};
++
++struct Screen {
++    // The system layer keeps the farewell in front of the avatar, any info card,
++    // and the launcher screensaver. Its objects live until power is cut.
++    std::unique_ptr<Avatar> avatar;
++    lv_obj_t* curtain = nullptr;
++    int last_glow = -1;
++
++    void Show()
++    {
++        const DisplayGuard guard(70);
++        if (!guard.locked) return;
++        auto* root = lv_obj_create(lv_layer_sys());
++        lv_obj_remove_style_all(root);
++        lv_obj_set_size(root, lv_pct(100), lv_pct(100));
++        lv_obj_remove_flag(root, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(root, LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_move_foreground(root);
++        lv_obj_set_style_bg_color(root, lv_color_hex(0x25130C), 0);
++        lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
++        GetStackChan().clearModifiers();
++        GetStackChan().leftNeonLight().setDuration(0.06f);
++        GetStackChan().rightNeonLight().setDuration(0.06f);
++        set_lights(0);
++
++        try {
++            auto face = std::make_unique<Avatar>();
++            face->init(root);
++            face->setFarewellPose(Pose::Smile, 0, 0);
++            avatar = std::move(face);
++        } catch (const std::bad_alloc&) {
++            ESP_LOGW(tag, "Goodbye avatar unavailable");
++        }
++        auto* caption = lv_label_create(root);
++        lv_label_set_text_static(caption, "Bye-bye!");
++        lv_obj_set_style_text_font(caption, &lv_font_montserrat_20, 0);
++        lv_obj_set_style_text_color(caption, lv_color_hex(0xFFF2E2), 0);
++        lv_obj_set_style_bg_color(caption, lv_color_hex(0x2B180F), 0);
++        lv_obj_set_style_bg_opa(caption, LV_OPA_90, 0);
++        lv_obj_set_style_radius(caption, LV_RADIUS_CIRCLE, 0);
++        lv_obj_set_style_pad_hor(caption, 17, 0);
++        lv_obj_set_style_pad_ver(caption, 6, 0);
++        lv_obj_align(caption, LV_ALIGN_BOTTOM_MID, 0, -11);
++
++        curtain = lv_obj_create(root);
++        lv_obj_remove_style_all(curtain);
++        lv_obj_set_size(curtain, lv_pct(100), lv_pct(100));
++        lv_obj_remove_flag(curtain, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_remove_flag(curtain, LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_set_style_bg_color(curtain, lv_color_black(), 0);
++        lv_obj_set_style_bg_opa(curtain, LV_OPA_TRANSP, 0);
++        ESP_LOGI(tag, "Goodbye screen ready");
++    }
++
++    void Update(Pose pose, int opening, int glow, uint8_t darkness)
++    {
++        const DisplayGuard guard(30);
++        if (!guard.locked) return;
++        if (avatar) avatar->setFarewellPose(pose, opening, static_cast<uint8_t>(glow));
++        if (last_glow != glow) {
++            set_lights(glow);
++            last_glow = glow;
++        }
++        if (curtain && lv_obj_get_style_bg_opa(curtain, LV_PART_MAIN) != darkness) {
++            lv_obj_set_style_bg_opa(curtain, darkness, 0);
++        }
++    }
++};
++
++}  // namespace
++
++bool Active()
++{
++    return active.load();
++}
++
++void Run(CoreS3AudioCodec& codec, Backlight& backlight)
++{
++    active.store(true);
++    if (backlight.brightness() < 38) backlight.SetBrightness(38, false);
++    static Screen screen;
++    screen.Show();
++    const uint32_t began = now_ms();
++    vTaskDelay(pdMS_TO_TICKS(intro_ms));
++    if (xTaskCreate([](void* argument) {
++            auto* speaker = static_cast<CoreS3AudioCodec*>(argument);
++            const int written = speaker->PlayShutdownAudio(goodbye_start, clip_samples(), audio_start_ms);
++            audio_end_ms.store(now_ms());
++            ESP_LOGI(tag, "Goodbye PCM dispatched %d/%d samples", written, clip_samples());
++            vTaskDelete(nullptr);
++        }, "goodbye_audio", 4096, &codec, 6, nullptr) != pdPASS) {
++        ESP_LOGW(tag, "Goodbye audio task unavailable");
++    }
++
++    const uint32_t clip_ms = (clip_samples() + samples_per_ms - 1) / samples_per_ms;
++    for (;;) {
++        const uint32_t now = now_ms();
++        const uint32_t elapsed = now - began;
++        if (elapsed >= max_ms) break;
++        const uint32_t started = audio_start_ms.load();
++        const uint32_t finished = audio_end_ms.load();
++        const uint32_t speech_start = started ? started - began : intro_ms;
++        const uint32_t age = elapsed >= speech_start ? elapsed - speech_start : 0;
++        if (age < clip_ms) {
++            // One blue pulse per syllable in the embedded recording. The mouth
++            // and boom mic follow the same 24 kHz PCM that reaches the speaker.
++            const int glow = std::max(pulse(age, 10, 142, 318), pulse(age, 338, 487, 790));
++            screen.Update(Pose::Speaking, mouth_opening(age), glow, LV_OPA_TRANSP);
++        } else {
++            // Allow the final I2S DMA buffer to play before the closing blink.
++            const uint32_t speech_end = finished ? std::max(speech_start + clip_ms, finished - began + 90)
++                                                 : speech_start + clip_ms;
++            const uint32_t after = elapsed >= speech_end ? elapsed - speech_end : 0;
++            const uint32_t fade_start = resting_ms + closed_ms;
++            const uint32_t fade = after > fade_start ? std::min(fade_ms, after - fade_start) : 0;
++            screen.Update(after < resting_ms ? Pose::SoftSmile : Pose::EyesClosed, 0, 0, fade * 255 / fade_ms);
++            if (fade == fade_ms) break;
++        }
++        vTaskDelay(pdMS_TO_TICKS(30));
++    }
++    screen.Update(Pose::EyesClosed, 0, 0, LV_OPA_COVER);
++    vTaskDelay(pdMS_TO_TICKS(50));
++}
++
++}  // namespace saoirse_shutdown
+--- /dev/null
++++ b/main/hal/board/shutdown_sequence.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++class Backlight;
++class CoreS3AudioCodec;
++
++namespace saoirse_shutdown {
++
++bool Active();
++void Run(CoreS3AudioCodec& codec, Backlight& backlight);
++
++}  // namespace saoirse_shutdown

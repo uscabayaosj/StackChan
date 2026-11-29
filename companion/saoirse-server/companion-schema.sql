@@ -33,4 +33,12 @@ CREATE TABLE IF NOT EXISTS companion_command (
   expires_at timestamptz NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS companion_notification_devices (
+  installation_id text PRIMARY KEY,
+  token text NOT NULL,
+  environment text NOT NULL CHECK (environment IN ('sandbox', 'production')),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (environment, token)
+);
+
 COMMIT;

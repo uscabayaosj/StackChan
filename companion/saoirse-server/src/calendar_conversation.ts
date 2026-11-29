@@ -10,6 +10,10 @@ const CONFIRM = /^confirm (?:the )?calendar change[.!?]*$/i;
 const CANCEL = /^cancel (?:the )?calendar change[.!?]*$/i;
 const CALENDAR_REQUEST = /\b(?:(?:my|the|iCloud|Apple) calendar|calendar (?:events?|entries|appointments?)|my (?:agenda|schedule|appointments?)|(?:am i|do i have any time) free|what (?:do i have|have i got) (?:scheduled|on (?:today|tomorrow|this week)))\b/i;
 
+export function asksAboutCalendar(text: string, name?: string): boolean {
+  return CALENDAR_REQUEST.test(text) || Boolean(name && text.toLowerCase().includes(name.toLowerCase()));
+}
+
 const DATE = 'Local date YYYY-MM-DD or local date and time YYYY-MM-DDTHH:mm, without an offset.';
 const CALENDAR_TOOL: ToolSpec = {
   type: 'function',
@@ -55,12 +59,15 @@ export class CalendarConversation {
 
   accepts(speech: string, now: number): boolean {
     const text = speech.trim();
-    if (CONFIRM.test(text) || CANCEL.test(text) || CALENDAR_REQUEST.test(text) ||
-      (this.name && text.toLowerCase().includes(this.name.toLowerCase())) ||
+    if (CONFIRM.test(text) || CANCEL.test(text) || asksAboutCalendar(text, this.name) ||
       (this.clarification && now <= this.clarification.until)) return true;
+    this.reset();
+    return false;
+  }
+
+  reset(): void {
     this.pending = undefined;
     this.clarification = undefined;
-    return false;
   }
 
   stage(change: CalendarChange, now: number): void {

@@ -20,6 +20,7 @@
 		D7C30FC30B67203E753DBA8C /* WiFiProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4BB2C377171DD142FB8E730 /* WiFiProtocol.swift */; };
 		DEF2A5A7356DF74135BE3E21 /* SaoirseApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18888CFC22DF5D2498C14E27 /* SaoirseApp.swift */; };
 		DF74B52E34BCF5D393348DBC /* Directions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16D449626BD749B6467D80E2 /* Directions.swift */; };
+		E32170FCC77FA5369400C822 /* RouteNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A486B1AC37D7BD1CCE3FA41 /* RouteNotifications.swift */; };
 		EB8C3E3E9B8503A0C70E0E94 /* StackChanBluetooth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D08CD9CEF975E82497FEA7A /* StackChanBluetooth.swift */; };
 /* End PBXBuildFile section */
 
@@ -28,6 +29,7 @@
 		15A1F7B116434E494766A916 /* Saoirse.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Saoirse.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		16D449626BD749B6467D80E2 /* Directions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Directions.swift; sourceTree = "<group>"; };
 		18888CFC22DF5D2498C14E27 /* SaoirseApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaoirseApp.swift; sourceTree = "<group>"; };
+		2A486B1AC37D7BD1CCE3FA41 /* RouteNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteNotifications.swift; sourceTree = "<group>"; };
 		31F5ECD32F93ABB36BCC2CAB /* NetworkProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProfileStore.swift; sourceTree = "<group>"; };
 		3EEE9FB88704A60D5CE3ACB4 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		832DA2460CFFF1B6164A612F /* NetworkProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProfile.swift; sourceTree = "<group>"; };
@@ -51,6 +53,7 @@
 				0861FE70A13A8CD5781FBA0D /* DirectionsView.swift */,
 				D03BAAB076747C9D1F5941F5 /* HistoryView.swift */,
 				31F5ECD32F93ABB36BCC2CAB /* NetworkProfileStore.swift */,
+				2A486B1AC37D7BD1CCE3FA41 /* RouteNotifications.swift */,
 				18888CFC22DF5D2498C14E27 /* SaoirseApp.swift */,
 				E479F4A8194EAC13A984CBC4 /* SaoirseTheme.swift */,
 				3EEE9FB88704A60D5CE3ACB4 /* SettingsView.swift */,
@@ -164,6 +167,7 @@
 				3A7B401C87B020A22E58559B /* HistoryView.swift in Sources */,
 				A9B7E9F7BB379D64A013BBD0 /* NetworkProfile.swift in Sources */,
 				AA09132B5F449DC5EDF17984 /* NetworkProfileStore.swift in Sources */,
+				E32170FCC77FA5369400C822 /* RouteNotifications.swift in Sources */,
 				DEF2A5A7356DF74135BE3E21 /* SaoirseApp.swift in Sources */,
 				2FE1AEBE7480BB2B504EE150 /* SaoirseTheme.swift in Sources */,
 				D579AFA99AE34B9BAF448B0E /* SettingsView.swift in Sources */,
@@ -180,9 +184,11 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(SAOIRSE_PUSH_ENTITLEMENTS)";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Saoirse;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your nearby Saoirse to configure Wi-Fi.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -192,6 +198,8 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.uscabayao.SaoirseCompanion;
+				SAOIRSE_APNS_ENVIRONMENT = "";
+				SAOIRSE_PUSH_ENTITLEMENTS = "";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -201,9 +209,11 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(SAOIRSE_PUSH_ENTITLEMENTS)";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Saoirse;
 				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Connect to your nearby Saoirse to configure Wi-Fi.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -213,6 +223,8 @@
 					"@executable_path/Frameworks",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.uscabayao.SaoirseCompanion;
+				SAOIRSE_APNS_ENVIRONMENT = "";
+				SAOIRSE_PUSH_ENTITLEMENTS = "";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
 			};

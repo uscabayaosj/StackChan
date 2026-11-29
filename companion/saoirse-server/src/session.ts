@@ -8,12 +8,13 @@ import { FRAME_MS, OUTPUT_SAMPLE_RATE, OUT_FRAME_BYTES, rms, type OpusCodec } fr
 import { EnergyVad } from './vad.js';
 import { SentenceAccumulator, extractEmotion, speechText } from './text.js';
 import { SYSTEM_PROMPT } from './persona.js';
+import { ASSISTANT_INSTRUCTIONS, assistantRequest } from './assistant_request.js';
 import { formatLocalTime, localHourMinute, spokenTime } from './clock.js';
 import type { ChatMessage, ChatEvent, ToolCall, ToolSpec } from './llm.js';
 import { DeviceMcp } from './mcp.js';
 import { callWithDeadline } from './deadline.js';
 import type { ServerTool } from './server_tools.js';
-import { CalendarConversation } from './calendar_conversation.js';
+import { asksAboutCalendar, CalendarConversation } from './calendar_conversation.js';
 import type { CalendarChange, ICloudCalendar } from './icloud_calendar.js';
 import { makeLiveCard, type LiveCard, type LiveCardItem } from './live_cards.js';
 
@@ -34,6 +35,7 @@ export interface SessionDeps {
   transcribe(pcm: Buffer, signal: AbortSignal): Promise<string>;
   /** Yields text (plain strings or text events) and, when `tools` are offered and the model wants them, one `tool_calls` event. */
   chat(messages: ChatMessage[], signal: AbortSignal, tools?: ToolSpec[]): AsyncGenerator<string | ChatEvent>;
+  assistantChat?: SessionDeps['chat'];
   synthesize(text: string, signal: AbortSignal): AsyncGenerator<Buffer>;
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -97,6 +99,13 @@ export const MAX_LEAD_FRAMES = 30;
 export const TTS_STOP_MARGIN_MS = 500;
 /** How many LLM rounds a turn may take (each tool round is one more LLM call). */
 export const MAX_TOOL_ROUNDS = 4;
+const ASSISTANT_DEADLINE_MS = 45_000;
+const ASSISTANT_MODEL_ROUNDS = 6;
+const ASSISTANT_MAX_CALLS = 9;
+const ASSISTANT_FOLLOW_UP_MS = 30_000;
+const ASSISTANT_SERVER_TOOLS = new Set(['get_weather', 'get_london_departures', DIRECTIONS_TOOL,
+  'web_search', 'calculate', 'convert_units', 'seconds_until', 'show_word_definition']);
+const ASSISTANT_LOCAL_READS = new Set(['self.robot.get_indoor_climate', 'self.get_device_status']);
 const DEVICE_WRITES = new Set([FACE_SPEAKER, HEAD_ANGLES, 'self.robot.set_led_color',
   'self.robot.create_reminder', 'self.robot.start_timer', 'self.robot.stop_reminder', 'self.audio_speaker.set_volume',
   'self.screen.set_brightness', 'self.screen.set_theme']);
@@ -175,6 +184,7 @@ export class Session {
   private utterPeakRms = 0;
   private lastTransport?: Record<string, unknown>;
   private directionsQuestion?: { route: DirectionsQuery; expiresAt: number };
+  private assistantFollowUpUntil = -Infinity;
   private readonly calendar?: CalendarConversation;
   private inputFrames = 0;
   private guardedFrames = 0;
@@ -397,8 +407,11 @@ export class Session {
     const heard = `utterance ${stats.ms} ms, peak rms ${stats.peak.toFixed(3)}`;
     if (!text) { this.deps.log(`${heard}: empty transcript`); return; }
     const now = this.deps.now();
-    let calendar = this.calendar?.accepts(text, now) ? this.calendar : undefined;
-    this.deps.log(calendar || !this.deps.config.logConversation ? heard : `${heard}: "${text}"`);
+    const assistantTask = assistantRequest(text) ?? (now < this.assistantFollowUpUntil ? text : undefined);
+    this.assistantFollowUpUntil = -Infinity;
+    const assistantCalendar = assistantTask !== undefined && asksAboutCalendar(assistantTask, this.deps.config.iCloudCalendar?.name);
+    let calendar = assistantTask === undefined && this.calendar?.accepts(text, now) ? this.calendar : undefined;
+    this.deps.log(calendar || assistantCalendar || !this.deps.config.logConversation ? heard : `${heard}: "${text}"`);
     this.socket.sendText({ session_id: this.sessionId, type: 'stt', text });
     const definitionRequest = /\b(?:define|definition of|meaning of|what (?:does|do|did)\b[^?]*\bmean)\b/i.test(text);
     const transport = parseRailRequest(text) ?? parseBusRequest(text, this.lastTransport);
@@ -488,7 +501,60 @@ export class Session {
     let userMessage: ConversationMessage | undefined;
     const liveLookups: LiveLookup[] = [];
     let calendarChange: CalendarChange | undefined;
+    let assistantDirectionsCard: LiveCard | undefined;
     try {
+      if (assistantTask !== undefined) {
+        replyRoute = 'assistant mode';
+        busReply = false;
+        this.lastTransport = undefined;
+        this.directionsQuestion = undefined;
+        this.calendar?.reset();
+        if (!assistantCalendar) {
+          userMessage = { role: 'user', content: text };
+          this.history.push(userMessage);
+          this.trimHistory();
+        }
+        if (!assistantTask) {
+          full = 'What would you like me to work out?';
+          sendEmotion();
+          await speak(full);
+          completed = !this.abortRequested;
+          if (completed) this.assistantFollowUpUntil = this.deps.now() + ASSISTANT_FOLLOW_UP_MS;
+          return;
+        }
+        sendEmotion();
+        await speak('I’ll work through that.');
+        if (this.abortRequested || signal.aborted) return;
+        let keepAlive: unknown;
+        const tick = () => {
+          if (this.abortRequested || signal.aborted || !this.socket.isOpen) return;
+          this.socket.sendBinary(this.deps.codec.encodeFrame(Buffer.alloc(OUT_FRAME_BYTES)));
+          playEnd = Math.max(playEnd, this.deps.now()) + FRAME_MS;
+          keepAlive = this.timers.setTimeout(tick, TOOL_KEEPALIVE_MS);
+        };
+        keepAlive = this.timers.setTimeout(tick, TOOL_KEEPALIVE_MS);
+        try {
+          full = await callWithDeadline('assistant task', ASSISTANT_DEADLINE_MS, signal, s =>
+            this.workThroughTask(assistantTask, system, assistantCalendar, s, liveLookups, card => {
+              // The robot has one overlay. Save the route for when speech ends so another lookup
+              // cannot replace it before the listener has time to read the directions.
+              if (card.kind === 'directions') assistantDirectionsCard = card;
+              else this.sendCard(card);
+            }));
+        } catch {
+          if (this.abortRequested || signal.aborted || !this.socket.isOpen) return;
+          this.deps.log('assistant task interrupted');
+          full = 'I couldn’t finish checking that. Please give me one part to try again.';
+        } finally {
+          this.timers.clearTimeout(keepAlive);
+        }
+        if (this.abortRequested || signal.aborted) return;
+        for (const line of acc.push(sendEmotion())) await speak(line);
+        const tail = acc.flush();
+        if (tail) await speak(tail);
+        completed = !this.abortRequested;
+        return;
+      }
       if (calendar) {
         const reply = await calendar.respond(text, now, signal, this.deps.chat);
         if (this.abortRequested) return;
@@ -740,6 +806,7 @@ export class Session {
           await this.deps.sleep(Math.min(FRAME_MS, remaining));
         }
         if (this.socket.isOpen) {
+          if (completed && !this.abortRequested && !signal.aborted && assistantDirectionsCard) this.sendCard(assistantDirectionsCard);
           this.deps.log(`reply timing: route ${replyRoute}, first audio ${firstAudioAt === undefined ? 'none' : firstAudioAt - replyStartedAt + ' ms'}, voiced ${audioFrames * FRAME_MS} ms, stop ${this.deps.now() - replyStartedAt} ms`);
           this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'stop' });
           // Echo guard only after a reply that played out; after an abort the device already
@@ -751,7 +818,7 @@ export class Session {
       const reply = completed && !busReply ? full.trim() : spoken.join(' ');
       if (calendarChange && completed && !this.abortRequested && this.socket.isOpen) calendar?.stage(calendarChange, this.deps.now());
       if (userMessage && liveLookups.length) userMessage.liveLookups = liveLookups;
-      if (reply && !calendar) this.history.push({ role: 'assistant', content: reply });
+      if (reply && !calendar && !assistantCalendar) this.history.push({ role: 'assistant', content: reply });
       if (!calendar && userMessage && this.deps.archiveTurn) {
         try { await this.deps.archiveTurn(this.sessionId, now, text, reply); }
         catch { this.deps.log('companion could not archive conversation turn'); }
@@ -759,6 +826,70 @@ export class Session {
       this.trimHistory();
       this.lastSpeechAt = this.deps.now();
     }
+  }
+
+  private async workThroughTask(task: string, system: string, useCalendar: boolean, signal: AbortSignal,
+    liveLookups: LiveLookup[], showCard: (card: LiveCard) => void): Promise<string> {
+    const calendar = useCalendar ? this.deps.calendar : undefined;
+    const serverTools = (this.deps.serverTools ?? []).filter(tool => ASSISTANT_SERVER_TOOLS.has(tool.spec.function.name)
+      && (!useCalendar || tool.spec.function.name !== 'web_search'));
+    if (calendar) {
+      serverTools.push({
+        spec: { type: 'function', function: {
+          name: 'get_calendar_agenda', description: 'Read the configured iCloud calendar for a date or time range.',
+          parameters: { type: 'object', required: ['from', 'until'], properties: {
+            from: { type: 'string', description: 'Inclusive local YYYY-MM-DD or YYYY-MM-DDTHH:mm.' },
+            until: { type: 'string', description: 'Exclusive local YYYY-MM-DD or YYYY-MM-DDTHH:mm. For a whole day use the next date.' },
+          } },
+        } },
+        timeoutMs: this.deps.config.toolTimeoutMs.other,
+        run: async (args, s, display) => (await calendar.list(args, s, display)).join(' '),
+      });
+    }
+    const deviceSpecs = this.mcp.toolSpecs().filter(tool => ASSISTANT_LOCAL_READS.has(tool.function.name));
+    const specs = [...serverTools.map(tool => tool.spec), ...deviceSpecs];
+    const context = useCalendar ? [] : this.history.slice(0, -1).map(({ liveLookups: _lookups, ...message }) => message);
+    const messages: ChatMessage[] = [
+      { role: 'system', content: `${system}\n\n${ASSISTANT_INSTRUCTIONS}${useCalendar && !calendar ? ' The calendar connection is unavailable.' : ''}` },
+      ...context, { role: 'user', content: task },
+    ];
+    const chat = this.deps.assistantChat ?? this.deps.chat;
+    let callsLeft = ASSISTANT_MAX_CALLS;
+    for (let round = 1; round <= ASSISTANT_MODEL_ROUNDS; round++) {
+      signal.throwIfAborted();
+      const offered = round < ASSISTANT_MODEL_ROUNDS && callsLeft > 0 ? specs : [];
+      let answer = '';
+      let requested: ToolCall[] = [];
+      for await (const event of chat(messages, signal, offered)) {
+        if (typeof event === 'string') answer += event;
+        else if (event.type === 'text') answer += event.text;
+        else requested = event.calls;
+      }
+      signal.throwIfAborted();
+      if (!requested.length) {
+        if (stripTag(answer).trim()) return answer.trim();
+        break;
+      }
+      if (!offered.length || requested.length > ASSISTANT_MAX_CALLS ||
+          new Set(requested.map(call => call.id)).size !== requested.length) break;
+      const offeredNames = new Set(offered.map(tool => tool.function.name));
+      const admitted = requested.filter(call => offeredNames.has(call.name)).slice(0, callsLeft);
+      callsLeft -= admitted.length;
+      const results = await this.runTools(admitted, signal, {
+        writesAllowed: false, cameraAvailable: false,
+        liveLookups, serverTools, privateResult: useCalendar, showCard,
+      });
+      signal.throwIfAborted();
+      messages.push({ role: 'assistant', content: null, tool_calls: requested.map(call => ({
+        id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments },
+      })) });
+      for (const call of requested) {
+        const result = results.find(result => result.id === call.id);
+        messages.push({ role: 'tool', tool_call_id: call.id, content: result?.text || result?.summary
+          || 'Error: this tool is unavailable for this task or the call budget is spent.' });
+      }
+    }
+    return 'I couldn’t finish checking that. Please give me one part to try again.';
   }
 
   private sendCard(card: LiveCard): void {
@@ -773,11 +904,15 @@ export class Session {
     hideReminders?: boolean;
     liveLookups: LiveLookup[];
     beforePhoto?: () => Promise<void>;
+    serverTools?: ServerTool[];
+    privateResult?: boolean;
+    showCard?: (card: LiveCard) => void;
   }): Promise<ToolResult[]> {
     const out: ToolResult[] = [];
     let writesAllowed = policy.writesAllowed;
     let movementFailed = false;
     for (const call of calls) {
+      if (signal.aborted) break;
       if ((DEVICE_WRITES.has(call.name) && (!writesAllowed || !policy.permitted?.has(call.name))) ||
           (call.name === CAMERA_TOOL && movementFailed)) {
         out.push({ id: call.id, text: 'Error: the requested device action could not be performed safely.' });
@@ -793,7 +928,7 @@ export class Session {
         continue;
       }
       const isCamera = call.name === CAMERA_TOOL;
-      const serverTool = this.deps.serverTools?.find(t => t.spec.function.name === call.name);
+      const serverTool = (policy.serverTools ?? this.deps.serverTools)?.find(t => t.spec.function.name === call.name);
       const timeoutMs = serverTool ? serverTool.timeoutMs : isCamera ? this.deps.config.toolTimeoutMs.camera : this.deps.config.toolTimeoutMs.other;
       let text: string;
       let summary: string | undefined;
@@ -810,7 +945,8 @@ export class Session {
               directions = route;
               if (call.name === 'get_london_departures') this.lastTransport = args;
               if (card.source === 'Open-Meteo' || card.source === 'TfL' || card.source === 'National Rail') lookupSource = card.source;
-              this.sendCard(card);
+              if (policy.showCard) policy.showCard(card);
+              else this.sendCard(card);
             });
           });
           if (directions && this.deps.publishDirections && !signal.aborted) {
@@ -859,7 +995,7 @@ export class Session {
         policy.liveLookups.push({ name: call.name, outcome, source: outcome === 'returned' ? lookupSource : undefined });
       }
       if (call.name === 'self.robot.set_head_angles') movementFailed = text.startsWith('Error:');
-      this.deps.log(!this.deps.config.logConversation
+      this.deps.log(policy.privateResult || !this.deps.config.logConversation
         ? `tool ${call.name}: ${text.startsWith('Error:') ? 'failed' : 'returned'}`
         : `tool ${call.name} ${call.arguments.slice(0, 80)} -> ${text.replace(/\s+/g, ' ').slice(0, 100)}`);
       out.push({ id: call.id, text, summary });

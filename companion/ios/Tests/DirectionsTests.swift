@@ -5,6 +5,20 @@ import Foundation
 @main
 enum DirectionsTests {
     static func main() throws {
+        let firstRoute = UUID().uuidString.lowercased()
+        let secondRoute = UUID().uuidString.lowercased()
+        var arrivals = RouteArrivals()
+        precondition(arrivals.receive(firstRoute) == nil)
+        precondition(arrivals.receive(firstRoute) == nil)
+        precondition(arrivals.receive(secondRoute) == secondRoute)
+        precondition(arrivals.receive(nil) == nil)
+        precondition(arrivals.receive(secondRoute) == nil)
+        var noPriorRoute = RouteArrivals()
+        precondition(noPriorRoute.receive(nil) == nil)
+        precondition(noPriorRoute.receive(secondRoute) == secondRoute)
+        precondition(RouteNotice(userInfo: ["kind": "directions", "routeId": secondRoute])?.routeID == secondRoute)
+        precondition(RouteNotice(userInfo: ["kind": "other", "routeId": secondRoute]) == nil)
+        precondition(RouteNotice(userInfo: ["kind": "directions", "routeId": "invalid"]) == nil)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         func sample(_ mode: String, geometry: [[Double]] = []) throws -> CompanionRoute {

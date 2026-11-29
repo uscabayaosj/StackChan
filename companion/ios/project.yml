@@ -10,8 +10,15 @@ targets:
     type: application
     platform: iOS
     sources: [Sources]
+    info:
+      path: Info.plist
+      properties:
+        SaoirseAPNSEnvironment: $(SAOIRSE_APNS_ENVIRONMENT)
     settings:
       base:
+        SAOIRSE_APNS_ENVIRONMENT: ''
+        SAOIRSE_PUSH_ENTITLEMENTS: ''
+        CODE_SIGN_ENTITLEMENTS: $(SAOIRSE_PUSH_ENTITLEMENTS)
         PRODUCT_BUNDLE_IDENTIFIER: com.uscabayao.SaoirseCompanion
         TARGETED_DEVICE_FAMILY: '1'
         GENERATE_INFOPLIST_FILE: YES

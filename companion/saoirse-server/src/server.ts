@@ -55,6 +55,10 @@ export function createDeps(cfg: Config, codec: OpusCodec = createCodec(), fetchI
       callWithDeadline('STT', cfg.sttTimeoutMs, signal, s => transcribe(cfg.elevenlabs, pcm, fetchImpl, { signal: s })),
     chat: (messages, signal, tools) =>
       streamWithDeadline('LLM', cfg.llmTimeoutMs, signal, s => streamChatEventsWithFallback(cfg.llm, cfg.fallbackLlm, messages, fetchImpl, { signal: s, tools })),
+    assistantChat: (messages, signal, tools) =>
+      streamWithDeadline('assistant model', cfg.llmTimeoutMs, signal, s => streamChatEventsWithFallback(
+        cfg.assistantLlm ?? { ...cfg.llm, maxTokens: Math.max(cfg.llm.maxTokens, 850) },
+        cfg.assistantLlm ? undefined : cfg.fallbackLlm, messages, fetchImpl, { signal: s, tools })),
     synthesize: (text, signal) =>
       streamWithDeadline('TTS', cfg.ttsTimeoutMs, signal, s => synthesizeToFrames(cfg.elevenlabs, text, codec, fetchImpl, { signal: s, gain: cfg.speechGain })),
     now: () => Date.now(),

@@ -5,6 +5,7 @@ import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHe
 import { setTimeout as delay } from 'node:timers/promises';
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import { bearerMatches } from './auth.js';
+import { createDirectionsPushSender, type PushEnvironment } from './apns.js';
 import type { Config } from './config.js';
 import {
   configuredProfile, controlAcknowledgement, controlReadings, defaultProfile, integer, json, maxJpeg, prefix, read, RequestError,
@@ -16,6 +17,8 @@ export interface RelayCache {
   get(key: string): Promise<unknown>;
   set(key: string, value: number | RobotPresence | DirectionsHandoff, options: { ttl: number }): Promise<unknown>;
 }
+
+const pushEnvironments = { development: 'sandbox', production: 'production' } as const;
 
 function keyPair() { return generateKeyPairSync('x25519'); }
 
@@ -45,11 +48,13 @@ function openFrame(value: string, recipient: KeyObject): Buffer {
 
 export class CloudCompanion implements CompanionService {
   private readonly sql: NeonQueryFunction<false, false>;
+  private readonly push = createDirectionsPushSender();
   readonly robotURL: string;
 
   constructor(
     private readonly cfg: Config, private readonly token: string,
     private readonly deviceId: string, connection: string, private readonly cache?: RelayCache,
+    private readonly defer?: (work: Promise<void>) => void,
   ) {
     if (!cfg.deviceToken || !cfg.otaSecret || cfg.deviceToken === token || cfg.otaSecret === token ||
         cfg.otaSecret === cfg.deviceToken || !/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
@@ -64,13 +69,13 @@ export class CloudCompanion implements CompanionService {
     this.sql = neon(connection);
   }
 
-  static fromEnvironment(cfg: Config, cache?: RelayCache): CloudCompanion | undefined {
+  static fromEnvironment(cfg: Config, cache?: RelayCache, defer?: (work: Promise<void>) => void): CloudCompanion | undefined {
     const { COMPANION_DATABASE_URL, COMPANION_TOKEN, COMPANION_DEVICE_ID } = process.env;
     if (!COMPANION_DATABASE_URL) return;
     if (!COMPANION_TOKEN || !COMPANION_DEVICE_ID || !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(COMPANION_DEVICE_ID)) {
       throw new Error('Set COMPANION_TOKEN and COMPANION_DEVICE_ID (Wi-Fi MAC address).');
     }
-    return new CloudCompanion(cfg, COMPANION_TOKEN, COMPANION_DEVICE_ID.toLowerCase(), COMPANION_DATABASE_URL, cache);
+    return new CloudCompanion(cfg, COMPANION_TOKEN, COMPANION_DEVICE_ID.toLowerCase(), COMPANION_DATABASE_URL, cache, defer);
   }
 
   owns(id: string): boolean { return id.toLowerCase() === this.deviceId; }
@@ -117,7 +122,51 @@ export class CloudCompanion implements CompanionService {
 
   async publishDirections(route: DirectionsRoute) {
     if (!this.cache) return;
-    await this.cache.set(this.cacheKey + ':directions', makeDirectionsHandoff(route), { ttl: directionsLifetimeSeconds });
+    const handoff = makeDirectionsHandoff(route);
+    await this.cache.set(this.cacheKey + ':directions', handoff, { ttl: directionsLifetimeSeconds });
+    if (this.push) {
+      const delivery = this.notifyDirections(handoff).catch(() => console.warn('[companion] route notification delivery failed'));
+      this.defer?.(delivery);
+    }
+  }
+
+  private async setNotifications(input: Record<string, unknown>) {
+    const { installationId, token, environment, enabled } = input;
+    if (typeof installationId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(installationId) ||
+        typeof enabled !== 'boolean') throw new RequestError(400, 'Invalid notification preferences.');
+    const id = installationId.toLowerCase();
+    const sql = this.sql;
+    if (!enabled) {
+      await sql`DELETE FROM companion_notification_devices WHERE installation_id = ${id}`;
+      return;
+    }
+    if (typeof token !== 'string' || !/^(?:[a-f0-9]{2}){1,256}$/.test(token) ||
+        (environment !== 'development' && environment !== 'production')) {
+      throw new RequestError(400, 'Invalid notification registration.');
+    }
+    const apnsEnvironment = pushEnvironments[environment];
+    if (!this.push?.supports(apnsEnvironment)) throw new RequestError(503, 'Push notifications are unavailable on this relay.');
+    await sql.transaction([
+      sql`DELETE FROM companion_notification_devices WHERE token = ${token} AND environment = ${apnsEnvironment} AND installation_id <> ${id}`,
+      sql`INSERT INTO companion_notification_devices (installation_id, token, environment) VALUES (${id}, ${token}, ${apnsEnvironment})
+          ON CONFLICT (installation_id) DO UPDATE SET token = EXCLUDED.token, environment = EXCLUDED.environment, updated_at = now()`,
+    ]);
+  }
+
+  private async notifyDirections(handoff: DirectionsHandoff) {
+    const push = this.push;
+    if (!push) return;
+    const sql = this.sql;
+    const rows = await sql`SELECT installation_id, token, environment, updated_at::text AS revision FROM companion_notification_devices`;
+    await Promise.all(rows.map(async row => {
+      const environment = row.environment as PushEnvironment;
+      if (!push.supports(environment)) return;
+      const status = await push.send({ environment, token: row.token }, handoff);
+      if (status === 'invalid') {
+        await sql`DELETE FROM companion_notification_devices WHERE installation_id = ${row.installation_id}
+            AND token = ${row.token} AND environment = ${environment} AND updated_at = ${row.revision}::timestamptz`;
+      }
+    }));
   }
 
   private async latestDirections(): Promise<DirectionsHandoff | null> {
@@ -148,6 +197,12 @@ export class CloudCompanion implements CompanionService {
         }
         case 'GET /directions':
           return send(res, 200, { route: await this.latestDirections() });
+        case 'GET /notifications':
+          return send(res, 200, { environments: Object.entries(pushEnvironments)
+            .filter(([, environment]) => this.push?.supports(environment)).map(([environment]) => environment) });
+        case 'POST /notifications':
+          await this.setNotifications(await json(req));
+          return send(res, 204);
         case 'GET /robot/poll':
           return await this.poll(controlReadings(req), res);
         case 'POST /robot/result':

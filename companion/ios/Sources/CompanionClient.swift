@@ -271,6 +271,7 @@ final class CompanionState {
     private var readback = RobotReadback()
     private(set) var connectionProblem: String?
     private(set) var lastHeadPosition: HeadPosition?
+    private let clearNotificationRegistration: (CompanionClient) async throws -> Void
 
     var status: RobotStatus? { readback.status }
     var client: CompanionClient? { pairing.map(CompanionClient.init) }
@@ -282,7 +283,8 @@ final class CompanionState {
         return status.online ? "Saoirse is online" : "Saoirse is offline"
     }
 
-    init() {
+    init(clearNotificationRegistration: @escaping (CompanionClient) async throws -> Void = { _ in }) {
+        self.clearNotificationRegistration = clearNotificationRegistration
         do { pairing = try Pairing.load() }
         catch { connectionProblem = error.localizedDescription }
     }
@@ -291,6 +293,11 @@ final class CompanionState {
         let revision = readback.revision
         let result: RobotStatus = try await CompanionClient(pairing: candidate).get("status")
         try Task.checkCancellation()
+        if let client, pairing != candidate {
+            let candidateClient = CompanionClient(pairing: candidate)
+            let sameRelay = client.pairing.server.appending(path: "api/companion") == candidate.server.appending(path: "api/companion")
+            try await clearNotificationRegistration(sameRelay ? candidateClient : client)
+        }
         try candidate.save()
         if pairing == candidate {
             readback.accept(result, requestedAt: revision)
@@ -302,7 +309,8 @@ final class CompanionState {
         pairing = candidate
     }
 
-    func unpair() throws {
+    func unpair() async throws {
+        if let client { try await clearNotificationRegistration(client) }
         try Pairing.remove()
         pairing = nil
         readback.reset(to: nil)
@@ -321,7 +329,7 @@ final class CompanionState {
         }
     }
 
-    func monitor() async {
+    func monitor(onStatus: (RobotStatus) async -> Void) async {
         guard let client else { return }
         while !Task.isCancelled && self.client == client {
             let revision = readback.revision
@@ -329,7 +337,10 @@ final class CompanionState {
                 let current: RobotStatus = try await client.get("status")
                 try Task.checkCancellation()
                 guard self.client == client else { return }
-                if readback.accept(current, requestedAt: revision) { connectionProblem = nil }
+                if readback.accept(current, requestedAt: revision) {
+                    connectionProblem = nil
+                    await onStatus(current)
+                }
             } catch {
                 guard !Task.isCancelled, self.client == client else { return }
                 if revision == readback.revision { connectionProblem = error.localizedDescription }
