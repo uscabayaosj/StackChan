@@ -186,6 +186,7 @@ export function attachWebSocket(
           archiveTurn: (id, at, user, reply) => paired.archive(id, at, user, reply),
           publishDirections: route => paired.publishDirections?.(route),
           startBusWatch: paired.startBusWatch?.bind(paired),
+          planDeparture: paired.planDeparture?.bind(paired),
         };
       }
       // A client without a Device-Id gets no shared memory: 'unknown' would mix unrelated callers.

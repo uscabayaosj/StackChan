@@ -1,4 +1,4 @@
-import type { DirectionsRoute } from './directions.js';
+import { DirectionsError, type DirectionsRoute } from './directions.js';
 import { activeDirections, directionsLifetimeSeconds, makeDirectionsHandoff, type DirectionsHandoff } from './directions_handoff.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, randomBytes, randomUUID, type KeyObject } from 'node:crypto';
@@ -8,6 +8,9 @@ import { bearerMatches } from './auth.js';
 import { createDirectionsPushSender, type PushEnvironment, type PushResult } from './apns.js';
 import { BusWatches, validWatchId, type BusWatchTick, type ScheduleBusWatch } from './bus_watch.js';
 import type { BusWatchRequest } from './bus_watch_request.js';
+import { LeavePlans, type LeavePlanTick, type ScheduleLeavePlan } from './leave_plan.js';
+import { ICloudCalendar } from './icloud_calendar.js';
+import { ICloudDav } from './icloud_dav.js';
 import type { Config } from './config.js';
 import {
   configuredProfile, controlAcknowledgement, controlReadings, defaultProfile, integer, json, maxJpeg, prefix, read, RequestError,
@@ -21,6 +24,7 @@ export interface RelayCache {
 }
 
 const pushEnvironments = { development: 'sandbox', production: 'production' } as const;
+type RelayJobs = { busWatch?: ScheduleBusWatch; leavePlan?: ScheduleLeavePlan };
 
 function keyPair() { return generateKeyPairSync('x25519'); }
 
@@ -52,12 +56,13 @@ export class CloudCompanion implements CompanionService {
   private readonly sql: NeonQueryFunction<false, false>;
   private readonly push = createDirectionsPushSender();
   private readonly watches: BusWatches;
+  private readonly departurePlans: LeavePlans;
   readonly robotURL: string;
 
   constructor(
     private readonly cfg: Config, private readonly token: string,
     private readonly deviceId: string, connection: string, private readonly cache?: RelayCache,
-    private readonly defer?: (work: Promise<void>) => void, scheduleWatch?: ScheduleBusWatch,
+    private readonly defer?: (work: Promise<void>) => void, jobs?: RelayJobs,
   ) {
     if (!cfg.deviceToken || !cfg.otaSecret || cfg.deviceToken === token || cfg.otaSecret === token ||
         cfg.otaSecret === cfg.deviceToken || !/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
@@ -71,18 +76,20 @@ export class CloudCompanion implements CompanionService {
     this.robotURL = new URL(prefix + '/robot', url).href;
     this.sql = neon(connection);
     const push = this.push;
-    this.watches = new BusWatches(this.sql, scheduleWatch, async watch =>
+    this.watches = new BusWatches(this.sql, jobs?.busWatch, async watch =>
       push ? this.notify(registration => push.sendBusWatch(registration, watch)) : false);
+    this.departurePlans = new LeavePlans(this.sql, jobs?.leavePlan, async plan =>
+      push ? this.notify(registration => push.sendLeavePlan(registration, { ...plan, stage: 'reminder' })) : false);
   }
 
   static fromEnvironment(cfg: Config, cache?: RelayCache, defer?: (work: Promise<void>) => void,
-    scheduleWatch?: ScheduleBusWatch): CloudCompanion | undefined {
+    jobs?: RelayJobs): CloudCompanion | undefined {
     const { COMPANION_DATABASE_URL, COMPANION_TOKEN, COMPANION_DEVICE_ID } = process.env;
     if (!COMPANION_DATABASE_URL) return;
     if (!COMPANION_TOKEN || !COMPANION_DEVICE_ID || !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(COMPANION_DEVICE_ID)) {
       throw new Error('Set COMPANION_TOKEN and COMPANION_DEVICE_ID (Wi-Fi MAC address).');
     }
-    return new CloudCompanion(cfg, COMPANION_TOKEN, COMPANION_DEVICE_ID.toLowerCase(), COMPANION_DATABASE_URL, cache, defer, scheduleWatch);
+    return new CloudCompanion(cfg, COMPANION_TOKEN, COMPANION_DEVICE_ID.toLowerCase(), COMPANION_DATABASE_URL, cache, defer, jobs);
   }
 
   owns(id: string): boolean { return id.toLowerCase() === this.deviceId; }
@@ -185,9 +192,14 @@ export class CloudCompanion implements CompanionService {
     return sent.some(Boolean);
   }
 
-  async startBusWatch(request: BusWatchRequest, signal: AbortSignal): Promise<string> {
+  private async hasPushRegistration(): Promise<boolean> {
+    if (!this.push) return false;
     const devices = await this.sql`SELECT DISTINCT environment FROM companion_notification_devices`;
-    if (!devices.some(row => this.push?.supports(row.environment as PushEnvironment))) {
+    return devices.some(row => this.push?.supports(row.environment as PushEnvironment));
+  }
+
+  async startBusWatch(request: BusWatchRequest, signal: AbortSignal): Promise<string> {
+    if (!await this.hasPushRegistration()) {
       return 'Turn on Saoirse alerts in the companion app, then ask me to start the bus watch again.';
     }
     const status = await this.watches.start(request, signal);
@@ -200,6 +212,57 @@ export class CloudCompanion implements CompanionService {
 
   async checkBusWatch(tick: BusWatchTick): Promise<void> {
     await this.watches.check(tick);
+  }
+
+  async planDeparture(origin: string, signal: AbortSignal): Promise<string> {
+    const settings = this.cfg.iCloudCalendar;
+    if (!settings) return 'I need a connected calendar to plan when you should leave.';
+    const [canNotify, current] = await Promise.all([this.hasPushRegistration(), this.departurePlans.latest()]);
+    if (!canNotify) return 'Turn on Saoirse alerts in the companion app, then ask me again.';
+    if (current?.status === 'scheduled') return 'You already have a departure reminder. Open Leave on Time in the companion app to see or cancel it.';
+    signal.throwIfAborted();
+
+    const calendar = new ICloudCalendar(new ICloudDav(settings, fetch), this.cfg.deviceTz, settings.name);
+    let appointment;
+    try { appointment = await calendar.nextAppointment(Date.now(), signal); }
+    catch {
+      signal.throwIfAborted();
+      return 'I couldn’t check your iCloud calendar just now. Please try again in a moment.';
+    }
+    if (!appointment) return 'I couldn’t find an upcoming timed appointment in the next two days.';
+    if (!appointment.location || /^\s*(?:online|virtual|zoom|teams|video (?:call|meeting)|tbd)\b/i.test(appointment.location) ||
+        /\b(?:https?:\/\/|www\.)/i.test(appointment.location)) {
+      return 'Your next appointment needs a place or street address in the calendar before I can plan a trip.';
+    }
+
+    let result;
+    try { result = await this.departurePlans.start(origin, appointment, signal); }
+    catch (error) {
+      signal.throwIfAborted();
+      return error instanceof DirectionsError ? error.message : 'I couldn’t save the departure plan just now.';
+    }
+    if (result.result === 'busy') return 'There’s already a departure reminder in Leave on Time in the companion app.';
+    if (result.result === 'late') return 'TfL’s first usable journey leaves after the appointment starts. I couldn’t schedule a departure reminder.';
+    if (result.result !== 'scheduled') return 'I couldn’t schedule the departure reminder. Check Leave on Time in the companion app.';
+
+    const plan = result.plan;
+    const push = this.push;
+    if (push && plan.leaveAt > Date.now() + 15_000) {
+      const delivery = this.notify(registration => push.sendLeavePlan(registration, {
+        id: plan.id, expiresAt: plan.leaveAt, stage: 'ready',
+      })).then(() => undefined).catch(() => console.warn('[companion] departure plan notification delivery failed'));
+      this.defer?.(delivery);
+    }
+    const at = new Intl.DateTimeFormat('en-GB', {
+      timeZone: this.cfg.deviceTz, weekday: 'long', hour: 'numeric', minute: '2-digit', hour12: true,
+    });
+    const leaving = plan.leaveAt <= Date.now() + 30_000 ? 'Leave now' : `Leave by ${at.format(plan.leaveAt)}`;
+    const late = plan.arrivalAt > plan.appointmentAt ? ' TfL currently estimates you’ll arrive after your appointment starts.' : '';
+    return `${leaving}. Your route is in the iPhone companion, and I’ve set a departure reminder.${late}`;
+  }
+
+  async checkLeavePlan(tick: LeavePlanTick): Promise<void> {
+    await this.departurePlans.check(tick);
   }
 
   private async latestDirections(): Promise<DirectionsHandoff | null> {
@@ -239,6 +302,17 @@ export class CloudCompanion implements CompanionService {
           const id = target.searchParams.get('id');
           if (!validWatchId(id)) throw new RequestError(400, 'Choose the bus watch to cancel.');
           if (!await this.watches.cancel(id)) throw new RequestError(409, 'This bus watch is no longer active.');
+          return send(res, 204);
+        }
+        case 'GET /leave-plan': {
+          const id = target.searchParams.get('id');
+          if (id !== null && !validWatchId(id)) throw new RequestError(400, 'Choose the departure plan to view.');
+          return send(res, 200, { plan: await this.departurePlans.latest(id ?? undefined) });
+        }
+        case 'DELETE /leave-plan': {
+          const id = target.searchParams.get('id');
+          if (!validWatchId(id)) throw new RequestError(400, 'Choose the departure reminder to cancel.');
+          if (!await this.departurePlans.cancel(id)) throw new RequestError(409, 'This departure reminder is no longer scheduled.');
           return send(res, 204);
         }
         case 'GET /notifications':

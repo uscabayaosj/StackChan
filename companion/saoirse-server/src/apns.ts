@@ -10,6 +10,8 @@ export interface DirectionsPushSender {
   send(registration: PushRegistration, direction: { id: string; expiresAt: number }): Promise<PushResult>;
   sendBusWatch(registration: PushRegistration,
     watch: { id: string; expiresAt: number; line: string; expectedAt: number }): Promise<PushResult>;
+  sendLeavePlan(registration: PushRegistration,
+    plan: { id: string; expiresAt: number; stage: 'ready' | 'reminder' }): Promise<PushResult>;
 }
 
 const HOSTS = {
@@ -96,7 +98,7 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
     expiresAt: number;
     collapseId: string;
     body: string;
-    data: { kind: 'directions'; routeId: string } | { kind: 'bus-watch'; watchId: string };
+    data: { kind: 'directions'; routeId: string } | { kind: 'bus-watch'; watchId: string } | { kind: 'leave-plan'; planId: string };
   }): Promise<PushResult> {
     const token = tokens[registration.environment];
     if (!token || !/^(?:[0-9a-f]{2}){1,256}$/i.test(registration.token) ||
@@ -137,6 +139,15 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
         collapseId: 'bus-watch:' + watch.id,
         body: /^[A-Z]{0,3}\d{1,4}[A-Z]?$/.test(line) ? `Your ${line} bus is due soon.` : 'Your bus is due soon.',
         data: { kind: 'bus-watch', watchId: watch.id },
+      });
+    },
+    async sendLeavePlan(registration, plan) {
+      if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(plan.id)) return 'unavailable';
+      return sendAlert(registration, {
+        expiresAt: plan.expiresAt,
+        collapseId: `leave-${plan.stage}:${plan.id}`,
+        body: plan.stage === 'ready' ? 'Your travel plan is ready.' : 'It’s time to leave.',
+        data: { kind: 'leave-plan', planId: plan.id },
       });
     },
   };

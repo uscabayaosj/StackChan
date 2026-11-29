@@ -54,4 +54,20 @@ CREATE TABLE IF NOT EXISTS companion_bus_watch (
   arrival jsonb
 );
 
+CREATE TABLE IF NOT EXISTS companion_leave_plan (
+  slot boolean PRIMARY KEY DEFAULT true CHECK (slot),
+  id uuid NOT NULL,
+  title text NOT NULL,
+  origin text NOT NULL,
+  destination text NOT NULL,
+  appointment_at bigint NOT NULL,
+  leave_at bigint NOT NULL CHECK (leave_at < appointment_at),
+  arrival_at bigint NOT NULL,
+  created_at bigint NOT NULL,
+  state text NOT NULL CHECK (state IN ('scheduled', 'sending', 'reminded', 'cancelled', 'failed')),
+  route jsonb NOT NULL,
+  reviewed boolean NOT NULL,
+  claimed_at bigint
+);
+
 COMMIT;

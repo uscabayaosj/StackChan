@@ -49,9 +49,9 @@ struct SettingsView: View {
                 Text("Notifications")
             } footer: {
                 if notifications.status == .foreground {
-                    Text("Directions alerts appear while the companion app is open. Bus Watch alerts require push setup.")
+                    Text("Directions alerts appear while the companion app is open. Bus Watch and Leave on Time alerts require push setup.")
                 } else {
-                    Text("Get directions and Bus Watch arrival alerts. Tap an alert to open its details.")
+                    Text("Get directions, Bus Watch, and Leave on Time alerts. Tap an alert to open its details.")
                 }
             }
             .listRowBackground(SaoirseTheme.surface)

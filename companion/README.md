@@ -47,6 +47,12 @@ Say “Watch Stop C at Elms Road and tell me when the next bus is five minutes a
 
 Open **Bus Watch** on the companion’s **Saoirse** tab to see the stop, expiry and outcome, or cancel an active watch. Enable **Saoirse alerts** in the companion’s notification settings to receive Lock Screen alerts. The relay uses a private [Vercel Queue](https://vercel.com/docs/queues/quickstart) and checks TfL roughly every 30 seconds while a watch runs. Apply the bus watch table in [companion-schema.sql](saoirse-server/companion-schema.sql) and grant the relay role access to it.
 
+## Leave on Time
+
+Ask “When should I leave for my next appointment?” and give Saoirse the starting point when asked. She checks the next timed event within 48 hours on the configured iCloud calendar. The event needs a physical location. She plans a TfL journey aiming to arrive ten minutes early and tells you if the estimated arrival is after the appointment starts.
+
+Open **Saoirse → Leave on Time** to view the route, leave time and estimated arrival or cancel the reminder. **Saoirse alerts** sends the route to the iPhone and alerts you when it is time to leave. The Lock Screen alerts keep the appointment title and route inside the app. Saoirse rechecks TfL ten minutes before a future departure and can move the reminder earlier. The first build holds one plan at a time. Cancel and ask again after a calendar change. Apply the leave plan table in [companion-schema.sql](saoirse-server/companion-schema.sql) and grant the relay role access to it.
+
 ## Prepare Saoirse
 
 Build the [firmware patch](firmware/saoirse-companion.patch) against the StackChan `saoirse` branch at revision `88f806ee` with ESP-IDF 5.5.4. Use a clean copy. The firmware dependency setup applies the baseline Xiaozhi patch first.

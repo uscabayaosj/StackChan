@@ -4,6 +4,7 @@ struct CompanionNotice: Identifiable, Sendable {
     enum Destination: Equatable, Sendable {
         case directions(String)
         case busWatch(String)
+        case leavePlan(String)
     }
 
     let id = UUID()
@@ -17,6 +18,9 @@ struct CompanionNotice: Identifiable, Sendable {
         case "bus-watch":
             guard let watchID = userInfo["watchId"] as? String, UUID(uuidString: watchID) != nil else { return nil }
             destination = .busWatch(watchID)
+        case "leave-plan":
+            guard let planID = userInfo["planId"] as? String, UUID(uuidString: planID) != nil else { return nil }
+            destination = .leavePlan(planID)
         default:
             return nil
         }

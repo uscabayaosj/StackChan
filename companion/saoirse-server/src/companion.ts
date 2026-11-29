@@ -93,6 +93,7 @@ export interface CompanionService {
   archive(session: string, at: number, user: string, reply: string): void | Promise<void>;
   publishDirections?(route: DirectionsRoute): void | Promise<void>;
   startBusWatch?(request: BusWatchRequest, signal: AbortSignal): Promise<string>;
+  planDeparture?(origin: string, signal: AbortSignal): Promise<string>;
   handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void>;
 }
 
@@ -258,6 +259,9 @@ export class Companion implements CompanionService {
           break;
         case 'GET /bus-watch':
           send(res, 200, { watch: null });
+          break;
+        case 'GET /leave-plan':
+          send(res, 200, { plan: null });
           break;
         case 'POST /command':
           this.command(await json(req), res);

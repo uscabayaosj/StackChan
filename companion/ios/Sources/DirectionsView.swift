@@ -134,7 +134,7 @@ private extension RoutePoint {
     var coordinate: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
 }
 
-private struct RouteSheet: View {
+struct RouteSheet: View {
     let route: CompanionRoute
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL

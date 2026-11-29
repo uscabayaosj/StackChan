@@ -28,6 +28,22 @@ function mockResponse(status?: number) {
 
 beforeEach(() => http2.connect.mockReset());
 
+describe('Leave on Time alerts', () => {
+  const id = '4bde5129-6a92-4a37-b924-44fc8c7a7541';
+
+  it.each([['ready', 'Your travel plan is ready.'], ['reminder', 'It’s time to leave.']] as const)(
+    'keeps the %s alert private and sends it to the matching departure plan', async (stage, body) => {
+      const { open, end } = mockResponse(200);
+      const plan = { id, expiresAt: Date.now() + 120_000, stage, title: 'A private event', destination: 'A private place' };
+      expect(await createDirectionsPushSender(env)!.sendLeavePlan(registration, plan)).toBe('sent');
+      expect(open.mock.calls[0][0]['apns-collapse-id']).toBe(`leave-${stage}:${id}`);
+      expect(JSON.parse(end.mock.calls[0][0])).toEqual({
+        aps: { alert: { title: 'Saoirse', body }, sound: 'default' }, kind: 'leave-plan', planId: id,
+      });
+    },
+  );
+});
+
 describe('Directions alerts', () => {
   it('uses the registered APNs environment, a valid ES256 token, and a generic alert', async () => {
     const { open, end, destroy } = mockResponse(200);

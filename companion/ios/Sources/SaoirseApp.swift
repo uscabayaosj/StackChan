@@ -54,6 +54,15 @@ private struct CompanionTabs: View {
                             }
                         }
                 }
+            case .leavePlan(let planID):
+                NavigationStack {
+                    LeavePlanView(device: device, notifiedPlanID: planID)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { notifications.openedNotice = nil }
+                            }
+                        }
+                }
             }
         }
         .onChange(of: notifications.openedNotice?.id, initial: true) {
@@ -160,6 +169,16 @@ struct ControlView: View {
                     BusWatchView(device: device)
                 } label: {
                     Label("Bus Watch", systemImage: "bus")
+                        .font(.headline)
+                        .foregroundStyle(SaoirseTheme.action)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                        .background(SaoirseTheme.surface, in: .rect(cornerRadius: SaoirseTheme.radius))
+                }
+                NavigationLink {
+                    LeavePlanView(device: device)
+                } label: {
+                    Label("Leave on Time", systemImage: "calendar.badge.clock")
                         .font(.headline)
                         .foregroundStyle(SaoirseTheme.action)
                         .frame(maxWidth: .infinity, alignment: .leading)

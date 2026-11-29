@@ -46,6 +46,73 @@ function utter(s: Session, env: ReturnType<typeof makeEnv>) {
 
 const hello = JSON.stringify({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
 
+describe('Private departure planning', () => {
+  async function setup() {
+    const env = makeEnv();
+    let speech = '';
+    env.deps.transcribe = async () => speech;
+    const chat = vi.spyOn(env.deps, 'chat');
+    const archive = env.deps.archiveTurn = vi.fn();
+    const plan = env.deps.planDeparture = vi.fn<NonNullable<SessionDeps['planDeparture']>>(
+      async () => 'Leave at ten oh five for your private appointment.');
+    const session = new Session(env.socket, env.deps, 'departure-plan');
+    await session.handleText(hello);
+    async function ask(text: string) {
+      speech = text;
+      env.advance(1000);
+      await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+      utter(session, env);
+      await session.drain();
+    }
+    return { ...env, session, ask, chat, archive, plan };
+  }
+
+  it('plans a trip from the named origin without sending the private turn to chat or archives', async () => {
+    const env = await setup();
+    await env.ask('Hi, Stack Chan. Plan my trip to my next meeting from Waterloo Station.');
+    expect(env.plan).toHaveBeenCalledOnce();
+    expect(env.plan).toHaveBeenCalledWith('Waterloo Station', expect.any(AbortSignal));
+    expect(env.sent).toContainEqual(expect.objectContaining({ type: 'stt', text: 'Departure planning' }));
+    expect(env.sent.filter(message => message.state === 'sentence_start').map(message => message.text)).toEqual([
+      'I’ll check your calendar and route.', 'Leave at ten oh five for your private appointment.',
+    ]);
+    expect(env.chat).not.toHaveBeenCalled();
+    expect(env.archive).not.toHaveBeenCalled();
+    expect(env.session.history).toEqual([]);
+    expect(env.logs.join(' ')).not.toMatch(/Waterloo Station|private appointment/);
+  });
+
+  it('asks for an origin, reprompts for a vague place, and uses the named follow-up privately', async () => {
+    const env = await setup();
+    const prompt = 'Where are you starting from?';
+    await env.ask('When should I leave for my next appointment?');
+    await env.ask('From here.');
+    expect(env.plan).not.toHaveBeenCalled();
+    expect(env.sent.filter(message => message.state === 'sentence_start' && message.text === prompt)).toHaveLength(2);
+    await env.ask('Waterloo Station, London.');
+    expect(env.plan).toHaveBeenCalledOnce();
+    expect(env.plan).toHaveBeenCalledWith('Waterloo Station, London', expect.any(AbortSignal));
+    expect(env.chat).not.toHaveBeenCalled();
+    expect(env.archive).not.toHaveBeenCalled();
+    expect(env.session.history).toEqual([]);
+    expect(env.logs.join(' ')).not.toMatch(/next appointment|From here|Waterloo Station|private appointment/);
+  });
+
+  it('gives a generic error if the departure planner fails and lets an unrelated question through', async () => {
+    const env = await setup();
+    env.plan.mockRejectedValueOnce(new Error('Private routing error at 7 An Example Road'));
+    await env.ask('Work this out. Plan my trip to my next meeting from 7 An Example Road.');
+    expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'I couldn’t finish checking when you should leave.' }));
+    expect(env.logs.join(' ')).not.toMatch(/7 An Example Road|Private routing error/);
+    expect(env.archive).not.toHaveBeenCalled();
+    await env.ask('When should I leave for my next appointment?');
+    await env.ask('What is the time?');
+    expect(env.plan).toHaveBeenCalledOnce();
+    expect(env.chat).toHaveBeenCalledOnce();
+    expect(env.archive).toHaveBeenCalledOnce();
+  });
+});
+
 describe('Bus watch voice commands', () => {
   async function ask(env: ReturnType<typeof makeEnv>, text: string) {
     env.deps.transcribe = async () => text;

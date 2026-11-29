@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { Temporal } from '@js-temporal/polyfill';
 
 export type DirectionsMode = 'walk' | 'cycle' | 'drive' | 'transit';
 export type Coordinate = [latitude: number, longitude: number];
@@ -183,25 +184,120 @@ function tflShape(value: unknown): Coordinate[] {
   } catch { /* TfL occasionally omits geometry for a leg. */ }
   return [];
 }
-async function transitRoute(from: Place, to: Place, request: typeof fetch, signal: AbortSignal): Promise<RouteData> {
+
+type TfLJourney = {
+  duration?: number;
+  startDateTime?: string;
+  arrivalDateTime?: string;
+  legs?: { instruction?: { summary?: string }; mode?: { id?: string }; distance?: number; path?: { lineString?: string } }[];
+};
+type TfLSearchTime = { timeIs: 'Arriving'; at: number } | { timeIs: 'Departing' };
+const TFL_ZONE = 'Europe/London';
+
+async function transitJourneys(from: Place, to: Place, request: typeof fetch, signal: AbortSignal,
+  search?: TfLSearchTime): Promise<TfLJourney[]> {
   const londonArea = ([lat, lon]: Coordinate) => lat >= 51.1 && lat <= 51.9 && lon >= -0.85 && lon <= 0.5;
   if (![from.point,to.point].some(londonArea)) throw new DirectionsError('no_route', 'I can plan public transport journeys in the London area. Which London journey would you like?');
   const url = new URL(`https://api.tfl.gov.uk/Journey/JourneyResults/${from.point.join(',')}/to/${to.point.join(',')}`);
   url.searchParams.set('journeyPreference', 'leasttime');
+  if (search) url.searchParams.set('timeIs', search.timeIs);
+  if (search?.timeIs === 'Arriving') {
+    const local = Temporal.Instant.fromEpochMilliseconds(search.at).toZonedDateTimeISO(TFL_ZONE);
+    url.searchParams.set('date', local.toPlainDate().toString().replaceAll('-', ''));
+    url.searchParams.set('time', local.toPlainTime().toString({ smallestUnit: 'minute' }).replace(':', ''));
+  }
   const data = await json(url, request, signal);
   if (!Array.isArray(data?.journeys)) throw unavailable();
-  for (const journey of data.journeys) {
-    if (!positive(journey?.duration) || !Array.isArray(journey.legs) || !journey.legs.length) continue;
-    const legs = journey.legs as { instruction?: { summary?: string }; mode?: { id?: string; name?: string }; distance?: number; path?: {lineString?: string} }[];
-    if (!legs.some(l => l?.mode?.id && !['walking','cycle','cycling','bicycle','taxi','car'].includes(l.mode.id))) continue;
-    if (!legs.every(l => l?.mode?.id && tidy(l.instruction?.summary))) continue;
-    const steps = legs.map(l => ({instruction: tidy(l.instruction?.summary),
-      distanceMeters: l.mode?.id === 'walking' && positive(l.distance) ? Math.round(l.distance) : undefined, badge: l.mode?.id === 'walking' ? 'Walk' : undefined}));
-    return { source:'Powered by TfL', durationMinutes: Math.max(1,Math.round(journey.duration)),
-      // TfL can report tens of metres for a bus journey across London. Only its walk lengths are usable.
-      steps, geometry: bounded(legs.map(l => tflShape(l.path?.lineString))) };
+  return data.journeys;
+}
+
+function transitRouteData(journey: TfLJourney): RouteData | undefined {
+  const legs = journey?.legs;
+  if (!positive(journey?.duration) || !Array.isArray(legs) || !legs.length) return;
+  if (!legs.some(leg => leg?.mode?.id && !['walking','cycle','cycling','bicycle','taxi','car'].includes(leg.mode.id))) return;
+  if (!legs.every(leg => leg?.mode?.id && tidy(leg.instruction?.summary))) return;
+  const steps = legs.map(leg => ({ instruction: tidy(leg.instruction?.summary),
+    distanceMeters: leg.mode?.id === 'walking' && positive(leg.distance) ? Math.round(leg.distance) : undefined,
+    badge: leg.mode?.id === 'walking' ? 'Walk' : undefined }));
+  // TfL can report tens of metres for a bus journey across London. Only its walk lengths are usable.
+  return { source: 'Powered by TfL', durationMinutes: Math.max(1, Math.round(journey.duration)),
+    steps, geometry: bounded(legs.map(leg => tflShape(leg.path?.lineString))) };
+}
+
+async function transitRoute(from: Place, to: Place, request: typeof fetch, signal: AbortSignal): Promise<RouteData> {
+  for (const journey of await transitJourneys(from, to, request, signal)) {
+    const route = transitRouteData(journey);
+    if (route) return route;
   }
   throw noRoute();
+}
+
+function directionsRoute(route: RouteData, from: Place, to: Place, mode: DirectionsMode): DirectionsRoute {
+  return { ...route, origin: from.name, destination: to.name, mode,
+    originCoordinate: from.point, destinationCoordinate: to.point, steps: route.steps.slice(0, 60), totalSteps: route.steps.length };
+}
+
+function tflTimestamp(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(value)) return;
+  try {
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) return Temporal.Instant.from(value).epochMilliseconds;
+    // A local time in a DST gap or fold cannot identify a departure without an offset.
+    return Temporal.PlainDateTime.from(value).toZonedDateTime(TFL_ZONE, { disambiguation: 'reject' }).epochMilliseconds;
+  } catch {
+    return;
+  }
+}
+
+function selectTimedJourney(journeys: TfLJourney[], arriveBy?: number) {
+  const now = Date.now();
+  // TfL uses minute precision for the live departure search, which includes the current minute.
+  const earliestDeparture = arriveBy === undefined ? Math.floor(now / 60_000) * 60_000 : now;
+  const candidates = journeys.flatMap(journey => {
+    const departureAt = tflTimestamp(journey?.startDateTime), arrivalAt = tflTimestamp(journey?.arrivalDateTime);
+    if (departureAt === undefined || arrivalAt === undefined || departureAt < earliestDeparture || arrivalAt <= Math.max(now, departureAt) ||
+        (arriveBy !== undefined && arrivalAt > arriveBy)) return [];
+    return [{ journey, departureAt, arrivalAt }];
+  });
+  // For a deadline, the latest departure leaves the most time to get ready. Leaving now, choose the first arrival.
+  candidates.sort((a, b) => arriveBy === undefined ? a.arrivalAt - b.arrivalAt || b.departureAt - a.departureAt
+    : b.departureAt - a.departureAt || a.arrivalAt - b.arrivalAt);
+  for (const { journey, departureAt, arrivalAt } of candidates) {
+    const route = transitRouteData(journey);
+    if (route) return { route, departureAt, arrivalAt };
+  }
+}
+
+export async function getLeaveRoute(origin: string, destination: string, arriveBy: number, signal: AbortSignal,
+  fetchImpl: typeof fetch = fetch): Promise<{ route: DirectionsRoute; departureAt: number; arrivalAt: number }> {
+  const originName = input(origin), destinationName = input(destination);
+  if (!Number.isSafeInteger(arriveBy) || !Number.isFinite(new Date(arriveBy).getTime())) {
+    throw new DirectionsError('invalid_request', 'Please give a valid date and time to arrive by.');
+  }
+  try {
+    const from = await place(originName, fetchImpl, signal), to = await place(destinationName, fetchImpl, signal);
+    if (separation(from.point, to.point) < 8) throw new DirectionsError('no_route', 'The starting point and destination are at the same location.');
+    let timed: ReturnType<typeof selectTimedJourney>;
+    if (arriveBy > Date.now()) {
+      try {
+        const journeys = await transitJourneys(from, to, fetchImpl, signal, { timeIs: 'Arriving', at: arriveBy });
+        timed = selectTimedJourney(journeys, arriveBy);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof DirectionsError) || error.code !== 'no_route') throw error;
+      }
+    }
+    if (!timed) {
+      const journeys = await transitJourneys(from, to, fetchImpl, signal, { timeIs: 'Departing' });
+      timed = selectTimedJourney(journeys);
+    }
+    signal.throwIfAborted();
+    if (!timed) throw noRoute();
+    return { ...timed, route: directionsRoute(timed.route, from, to, 'transit') };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof DirectionsError) throw error;
+    throw unavailable();
+  }
 }
 
 export async function getDirections(
@@ -215,8 +311,7 @@ export async function getDirections(
     const from = await place(origin, request, signal, options.bias), to = await place(destination, request, signal, options.bias);
     if (separation(from.point, to.point) < 8) throw new DirectionsError('no_route', 'The starting point and destination are at the same location.');
     const route = params.mode === 'transit' ? await transitRoute(from, to, request, signal) : await streetRoute(from, to, params.mode, request, signal);
-    return { ...route, origin: from.name, destination: to.name, mode: params.mode,
-      originCoordinate: from.point, destinationCoordinate: to.point, steps: route.steps.slice(0,60), totalSteps: route.steps.length };
+    return directionsRoute(route, from, to, params.mode);
   } catch (e) {
     options.signal?.throwIfAborted();
     if (e instanceof DirectionsError) throw e;

@@ -11,6 +11,7 @@ interface EventTime { at: ZonedTime; allDay: boolean }
 interface EventWindow { start: EventTime; end: EventTime }
 interface CalendarEvent extends EventWindow { title: string; location?: string; component: EventComponent }
 export interface CalendarChange { preview: string[]; card?: LiveCard; save(signal: AbortSignal): Promise<void> }
+export interface LeaveAppointment { title: string; location?: string; startAt: number }
 
 const DAY_MS = 86_400_000;
 const MAX_DAYS = 31;
@@ -129,6 +130,24 @@ export class ICloudCalendar {
       (event.end.at.epochMilliseconds > window.start.at.epochMilliseconds ||
         (event.end.at.equals(event.start.at) && event.start.at.epochMilliseconds === window.start.at.epochMilliseconds)))
       .sort((a, b) => a.start.at.epochMilliseconds - b.start.at.epochMilliseconds);
+  }
+
+  async nextAppointment(now: number, signal: AbortSignal): Promise<LeaveAppointment | null> {
+    const start = Temporal.Instant.fromEpochMilliseconds(now);
+    const end = start.add({ hours: 48 });
+    const events = await this.events({
+      start: { at: start.toZonedDateTimeISO(this.zone), allDay: false },
+      end: { at: end.toZonedDateTimeISO(this.zone), allDay: false },
+    }, signal);
+    signal.throwIfAborted();
+    const next = events.find(event => !event.start.allDay && event.start.at.epochMilliseconds > now);
+    if (!next) return null;
+
+    return {
+      title: next.title,
+      ...(next.location ? { location: next.location } : {}),
+      startAt: next.start.at.epochMilliseconds,
+    };
   }
 
   async list(args: Record<string, unknown>, signal: AbortSignal, display?: (card: LiveCard) => void): Promise<string[]> {

@@ -63,6 +63,35 @@ describe('iCloud calendar', () => {
     expect(report.headers.get('Authorization')).toMatch(/^Basic /);
   });
 
+  it('returns only the next future timed appointment, including when its location is missing', async () => {
+    const now = Date.parse('2026-07-01T12:00:00Z');
+    const { calendar, calls } = setup({ query: ics(
+      allDay,
+      ['UID:ongoing', 'SUMMARY:Ongoing appointment', 'DTSTART:20260701T110000Z', 'DTEND:20260701T123000Z'],
+      ['UID:cancelled', 'STATUS:CANCELLED', 'DTSTART:20260701T121000Z', 'DTEND:20260701T124000Z'],
+      [...single, 'DESCRIPTION:Private notes'],
+      ['UID:later', 'SUMMARY:Later', 'DTSTART:20260701T150000Z', 'DTEND:20260701T160000Z', 'LOCATION:City Hall'],
+    ) });
+    await expect(calendar.nextAppointment(now, signal)).resolves.toEqual({
+      title: fixtureTitle, startAt: Date.parse('2026-07-01T13:00:00Z'),
+    });
+    expect(calls.find(call => call.method === 'REPORT')?.body)
+      .toContain('<c:expand start="20260701T120000Z" end="20260703T120000Z"/>');
+    expect(calls.some(call => call.method === 'PUT')).toBe(false);
+  });
+
+  it('uses the current time of a moved recurring appointment and enforces the lookup window', async () => {
+    const now = Date.parse('2026-07-01T12:00:00Z');
+    const event = (recurrence: string, start: string, end: string) => [
+      'UID:private-recurring-id', 'SUMMARY:Rehearsal', 'LOCATION:Waterloo Bridge\\, London',
+      `RECURRENCE-ID:${recurrence}Z`, `DTSTART:${start}Z`, `DTEND:${end}Z`,
+    ];
+    const read = (...events: string[][]) => setup({ query: ics(...events) }).calendar.nextAppointment(now, signal);
+    const moved = await read(event('20260701T140000', '20260701T160000', '20260701T170000'));
+    expect(moved).toEqual({ title: 'Rehearsal', location: 'Waterloo Bridge, London', startAt: Date.parse('2026-07-01T16:00:00Z') });
+    await expect(read(allDay, event('20260703T120000', '20260703T120000', '20260703T130000'))).resolves.toBeNull();
+  });
+
   it('rejects ambiguous calendar names and never forwards credentials to a non-Apple redirect', async () => {
     const duplicate = setup({ duplicate: true });
     await expect(duplicate.calendar.list(range, signal)).rejects.toThrow(/More than one/);
