@@ -187,6 +187,9 @@ export function attachWebSocket(
           publishDirections: route => paired.publishDirections?.(route),
           startBusWatch: paired.startBusWatch?.bind(paired),
           planDeparture: paired.planDeparture?.bind(paired),
+          personalAction: paired.personalAction?.bind(paired),
+          setRoomRule: paired.setRoomRule?.bind(paired),
+          homeControl: paired.homeControl?.bind(paired),
         };
       }
       // A client without a Device-Id gets no shared memory: 'unknown' would mix unrelated callers.

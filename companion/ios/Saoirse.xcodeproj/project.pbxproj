@@ -16,9 +16,15 @@
 		3A7B401C87B020A22E58559B /* HistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D03BAAB076747C9D1F5941F5 /* HistoryView.swift */; };
 		40C9E181A9340E33C0877B4C /* DirectionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0861FE70A13A8CD5781FBA0D /* DirectionsView.swift */; };
 		5405F9A3D25258F1686C616E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DCC2C94EA50A2E76550DD88B /* Assets.xcassets */; };
+		5575A44FA14F540F195684C1 /* SmartHomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F200DDF8333F4EAAAD3B012A /* SmartHomeView.swift */; };
+		5C45C4F8C6E6525B7FC3FE4F /* CompanionResource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 163592C79D4A22360919C147 /* CompanionResource.swift */; };
+		77E89019190F85308F83A5A2 /* RoomMonitorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9C0FA219945CDD86B8D6385 /* RoomMonitorView.swift */; };
 		A9B7E9F7BB379D64A013BBD0 /* NetworkProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 832DA2460CFFF1B6164A612F /* NetworkProfile.swift */; };
 		AA09132B5F449DC5EDF17984 /* NetworkProfileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31F5ECD32F93ABB36BCC2CAB /* NetworkProfileStore.swift */; };
+		C4AA2DE7720498EA30F4234E /* RoomMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 788BFF6E071723556EF404C9 /* RoomMonitor.swift */; };
+		CC79EC06947E0FC3A6BE5355 /* SmartHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 410BDA659C0656BFAAEACCD4 /* SmartHome.swift */; };
 		CCFBA23501A4D5F82938DE6A /* LeavePlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 239E10D0C4D13B9DBCE4C7F2 /* LeavePlanView.swift */; };
+		D4ABCDE197A5F889655AFFA8 /* PersonalItemsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F460DDFD4BDC7B426399C035 /* PersonalItemsView.swift */; };
 		D579AFA99AE34B9BAF448B0E /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3EEE9FB88704A60D5CE3ACB4 /* SettingsView.swift */; };
 		D6AC18330111E2FCC4A2920D /* BusWatchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDE775FB3F593AB379C32861 /* BusWatchView.swift */; };
 		D7C30FC30B67203E753DBA8C /* WiFiProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4BB2C377171DD142FB8E730 /* WiFiProtocol.swift */; };
@@ -26,19 +32,23 @@
 		DF74B52E34BCF5D393348DBC /* Directions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16D449626BD749B6467D80E2 /* Directions.swift */; };
 		EB8C3E3E9B8503A0C70E0E94 /* StackChanBluetooth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D08CD9CEF975E82497FEA7A /* StackChanBluetooth.swift */; };
 		EE92A06CBD8B38B32B746C3C /* CompanionNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0E323381893BDC0EFA6A824 /* CompanionNotice.swift */; };
+		FCA7BB9748F725E2B30BB3DA /* PersonalItems.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6D657A1217ED4EF9D0C1533 /* PersonalItems.swift */; };
 		FFFD6EA0BA89F01FD5175EE2 /* CompanionNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C98B99703543C1064A926C /* CompanionNotifications.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		0861FE70A13A8CD5781FBA0D /* DirectionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectionsView.swift; sourceTree = "<group>"; };
 		15A1F7B116434E494766A916 /* Saoirse.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Saoirse.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		163592C79D4A22360919C147 /* CompanionResource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionResource.swift; sourceTree = "<group>"; };
 		16D449626BD749B6467D80E2 /* Directions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Directions.swift; sourceTree = "<group>"; };
 		18888CFC22DF5D2498C14E27 /* SaoirseApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaoirseApp.swift; sourceTree = "<group>"; };
 		239E10D0C4D13B9DBCE4C7F2 /* LeavePlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeavePlanView.swift; sourceTree = "<group>"; };
 		31F5ECD32F93ABB36BCC2CAB /* NetworkProfileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProfileStore.swift; sourceTree = "<group>"; };
 		390C72729608F535620433FF /* LeavePlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeavePlan.swift; sourceTree = "<group>"; };
 		3EEE9FB88704A60D5CE3ACB4 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		410BDA659C0656BFAAEACCD4 /* SmartHome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartHome.swift; sourceTree = "<group>"; };
 		44C98B99703543C1064A926C /* CompanionNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionNotifications.swift; sourceTree = "<group>"; };
+		788BFF6E071723556EF404C9 /* RoomMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomMonitor.swift; sourceTree = "<group>"; };
 		832DA2460CFFF1B6164A612F /* NetworkProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkProfile.swift; sourceTree = "<group>"; };
 		9D08CD9CEF975E82497FEA7A /* StackChanBluetooth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StackChanBluetooth.swift; sourceTree = "<group>"; };
 		B06A14EBD8BEFEE55FBD3494 /* WiFiSetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiFiSetupView.swift; sourceTree = "<group>"; };
@@ -50,6 +60,10 @@
 		D4BB2C377171DD142FB8E730 /* WiFiProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WiFiProtocol.swift; sourceTree = "<group>"; };
 		DCC2C94EA50A2E76550DD88B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E479F4A8194EAC13A984CBC4 /* SaoirseTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaoirseTheme.swift; sourceTree = "<group>"; };
+		E6D657A1217ED4EF9D0C1533 /* PersonalItems.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalItems.swift; sourceTree = "<group>"; };
+		F200DDF8333F4EAAAD3B012A /* SmartHomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartHomeView.swift; sourceTree = "<group>"; };
+		F460DDFD4BDC7B426399C035 /* PersonalItemsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalItemsView.swift; sourceTree = "<group>"; };
+		F9C0FA219945CDD86B8D6385 /* RoomMonitorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomMonitorView.swift; sourceTree = "<group>"; };
 		FAA47BF08767E69A4A72A47B /* CameraView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -62,13 +76,17 @@
 				FAA47BF08767E69A4A72A47B /* CameraView.swift */,
 				C6E081B21364C40F75A81632 /* CompanionClient.swift */,
 				44C98B99703543C1064A926C /* CompanionNotifications.swift */,
+				163592C79D4A22360919C147 /* CompanionResource.swift */,
 				0861FE70A13A8CD5781FBA0D /* DirectionsView.swift */,
 				D03BAAB076747C9D1F5941F5 /* HistoryView.swift */,
 				239E10D0C4D13B9DBCE4C7F2 /* LeavePlanView.swift */,
 				31F5ECD32F93ABB36BCC2CAB /* NetworkProfileStore.swift */,
+				F460DDFD4BDC7B426399C035 /* PersonalItemsView.swift */,
+				F9C0FA219945CDD86B8D6385 /* RoomMonitorView.swift */,
 				18888CFC22DF5D2498C14E27 /* SaoirseApp.swift */,
 				E479F4A8194EAC13A984CBC4 /* SaoirseTheme.swift */,
 				3EEE9FB88704A60D5CE3ACB4 /* SettingsView.swift */,
+				F200DDF8333F4EAAAD3B012A /* SmartHomeView.swift */,
 				9D08CD9CEF975E82497FEA7A /* StackChanBluetooth.swift */,
 				B06A14EBD8BEFEE55FBD3494 /* WiFiSetupView.swift */,
 				7F10F57D48FB454FD95C0440 /* Protocol */,
@@ -84,6 +102,9 @@
 				16D449626BD749B6467D80E2 /* Directions.swift */,
 				390C72729608F535620433FF /* LeavePlan.swift */,
 				832DA2460CFFF1B6164A612F /* NetworkProfile.swift */,
+				E6D657A1217ED4EF9D0C1533 /* PersonalItems.swift */,
+				788BFF6E071723556EF404C9 /* RoomMonitor.swift */,
+				410BDA659C0656BFAAEACCD4 /* SmartHome.swift */,
 				D4BB2C377171DD142FB8E730 /* WiFiProtocol.swift */,
 			);
 			path = Protocol;
@@ -181,6 +202,7 @@
 				1E023C1423FE3E6A43539347 /* CompanionClient.swift in Sources */,
 				EE92A06CBD8B38B32B746C3C /* CompanionNotice.swift in Sources */,
 				FFFD6EA0BA89F01FD5175EE2 /* CompanionNotifications.swift in Sources */,
+				5C45C4F8C6E6525B7FC3FE4F /* CompanionResource.swift in Sources */,
 				DF74B52E34BCF5D393348DBC /* Directions.swift in Sources */,
 				40C9E181A9340E33C0877B4C /* DirectionsView.swift in Sources */,
 				3A7B401C87B020A22E58559B /* HistoryView.swift in Sources */,
@@ -188,9 +210,15 @@
 				CCFBA23501A4D5F82938DE6A /* LeavePlanView.swift in Sources */,
 				A9B7E9F7BB379D64A013BBD0 /* NetworkProfile.swift in Sources */,
 				AA09132B5F449DC5EDF17984 /* NetworkProfileStore.swift in Sources */,
+				FCA7BB9748F725E2B30BB3DA /* PersonalItems.swift in Sources */,
+				D4ABCDE197A5F889655AFFA8 /* PersonalItemsView.swift in Sources */,
+				C4AA2DE7720498EA30F4234E /* RoomMonitor.swift in Sources */,
+				77E89019190F85308F83A5A2 /* RoomMonitorView.swift in Sources */,
 				DEF2A5A7356DF74135BE3E21 /* SaoirseApp.swift in Sources */,
 				2FE1AEBE7480BB2B504EE150 /* SaoirseTheme.swift in Sources */,
 				D579AFA99AE34B9BAF448B0E /* SettingsView.swift in Sources */,
+				CC79EC06947E0FC3A6BE5355 /* SmartHome.swift in Sources */,
+				5575A44FA14F540F195684C1 /* SmartHomeView.swift in Sources */,
 				EB8C3E3E9B8503A0C70E0E94 /* StackChanBluetooth.swift in Sources */,
 				D7C30FC30B67203E753DBA8C /* WiFiProtocol.swift in Sources */,
 				21FB53504E9864F175DCFAD3 /* WiFiSetupView.swift in Sources */,

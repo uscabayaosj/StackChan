@@ -9,6 +9,9 @@ const loadBuiltin = createRequire(import.meta.url);
 import { bearerMatches } from './auth.js';
 import type { Config } from './config.js';
 import type { BusWatchRequest } from './bus_watch_request.js';
+import type { HomeRequest } from './home_control.js';
+import type { PersonalRequest } from './personal_request.js';
+import type { RoomRuleInput } from './room_monitor.js';
 
 export type Profile = {
   name: string; backend: 'primary' | 'fallback'; model: string;
@@ -94,6 +97,9 @@ export interface CompanionService {
   publishDirections?(route: DirectionsRoute): void | Promise<void>;
   startBusWatch?(request: BusWatchRequest, signal: AbortSignal): Promise<string>;
   planDeparture?(origin: string, signal: AbortSignal): Promise<string>;
+  personalAction?(request: PersonalRequest, signal: AbortSignal): Promise<string>;
+  setRoomRule?(request: RoomRuleInput, signal: AbortSignal): Promise<string>;
+  homeControl?(request: HomeRequest, signal: AbortSignal): Promise<string>;
   handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void>;
 }
 

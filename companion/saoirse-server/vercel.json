@@ -21,6 +21,10 @@
     "api/leave-plan-tick.ts": {
       "maxDuration": 30,
       "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "saoirse-leave-plan" }]
+    },
+    "api/personal-reminder-tick.ts": {
+      "maxDuration": 20,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "saoirse-personal-reminder" }]
     }
   },
   "outputDirectory": "public",

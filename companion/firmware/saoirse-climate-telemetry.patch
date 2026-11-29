@@ -1,0 +1,232 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,7 +2,7 @@
+ # CMakeLists in this exact order for cmake to work correctly
+ cmake_minimum_required(VERSION 3.16)
+ 
+-set(PROJECT_VER "1.6.30")
++set(PROJECT_VER "1.6.31")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+--- a/main/hal/companion_relay.cpp
++++ b/main/hal/companion_relay.cpp
+@@ -10,6 +10,7 @@
+ #include "board/stackchan_camera.h"
+ #include "board/stackchan_display.h"
+ #include "display.h"
++#include "env_iii.h"
+ #include "settings.h"
+ #include "system_info.h"
+ #include <stackchan/stackchan.h>
+@@ -18,13 +19,16 @@
+ #include <esp_heap_caps.h>
+ #include <esp_http_client.h>
+ #include <esp_netif.h>
++#include <esp_random.h>
+ #include <esp_timer.h>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/task.h>
+ #include <atomic>
++#include <cstdio>
+ #include <cstring>
+ #include <strings.h>
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ namespace {
+@@ -33,6 +37,21 @@
+ 
+ std::atomic<uint32_t> lastCameraMs{0};
+ 
++constexpr int64_t climatePeriodUs = 60'000'000;
++constexpr int64_t climateRetryUs = 5'000'000;
++constexpr size_t climateIdLength = 25;
++constexpr char climateIdHeader[] = "X-Saoirse-Climate-Id";
++constexpr char climateAckHeader[] = "X-Saoirse-Climate-Ack";
++constexpr char temperatureHeader[] = "X-Saoirse-Temperature-C";
++constexpr char humidityHeader[] = "X-Saoirse-Humidity-Percent";
++constexpr char pressureHeader[] = "X-Saoirse-Pressure-Hpa";
++
++struct ClimateSample {
++    env_iii::Reading reading;
++    int64_t measuredAt;
++    char id[climateIdLength + 1];
++};
++
+ bool wifiReady()
+ {
+     auto* station = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+@@ -44,6 +63,7 @@
+ struct Reply {
+     std::string body;
+     int retrySeconds = 0;
++    char climateAck[climateIdLength + 1]{};
+ };
+ 
+ esp_err_t collectReply(esp_http_client_event_t* event)
+@@ -56,6 +76,10 @@
+             reply.retrySeconds = value[0] - '0';
+         }
+     }
++    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
++        strcasecmp(event->header_key, climateAckHeader) == 0 && strlen(event->header_value) == climateIdLength) {
++        memcpy(reply.climateAck, event->header_value, climateIdLength);
++    }
+     if (event->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
+     if (event->data_len < 0 || reply.body.size() + event->data_len > 1024) return ESP_FAIL;
+     reply.body.append(static_cast<const char*>(event->data), event->data_len);
+@@ -88,6 +112,31 @@
+     setLevel("X-Saoirse-Volume", hal_bridge::board_get_speaker_volume());
+     setLevel("X-Saoirse-Brightness", Board::GetInstance().GetBacklight()
+              ? hal_bridge::board_get_backlight_brightness() : -1);
++}
++
++void clearClimateHeaders(esp_http_client_handle_t client)
++{
++    for (const char* key : {climateIdHeader, temperatureHeader, humidityHeader, pressureHeader}) {
++        esp_http_client_delete_header(client, key);
++    }
++}
++
++bool reportClimate(esp_http_client_handle_t client, const ClimateSample& sample)
++{
++    const auto setReading = [client](const char* header, const std::optional<float>& value) {
++        if (!value) return true;
++        char decimal[20];
++        const int written = std::snprintf(decimal, sizeof(decimal), "%.2f", static_cast<double>(*value));
++        return written > 0 && static_cast<size_t>(written) < sizeof(decimal) &&
++               esp_http_client_set_header(client, header, decimal) == ESP_OK;
++    };
++    const auto& reading = sample.reading;
++    if (esp_http_client_set_header(client, climateIdHeader, sample.id) == ESP_OK &&
++        setReading(temperatureHeader, reading.temperature_c) &&
++        setReading(humidityHeader, reading.relative_humidity_percent) &&
++        setReading(pressureHeader, reading.pressure_hpa)) return true;
++    clearClimateHeaders(client);
++    return false;
+ }
+ 
+ bool execute(const cJSON* body, Jpeg& jpeg, size_t& length, int64_t& liveUntil)
+@@ -154,6 +203,11 @@
+ void run(void*)
+ {
+     const auto deviceId = SystemInfo::GetMacAddress();
++    std::optional<ClimateSample> climate;
++    std::optional<uint64_t> climateBootNonce;
++    uint32_t climateSequence = 0;
++    int64_t nextClimateSampleAt = 0;
++    int64_t nextClimateSendAt = 0;
+     for (;;) {
+         if (!wifiReady()) {
+             vTaskDelay(pdMS_TO_TICKS(1500));
+@@ -194,8 +248,36 @@
+             esp_http_client_delete_header(client, "X-Command-Result");
+             esp_http_client_delete_header(client, "Content-Type");
+             reportLevels(client);
+-            if (esp_http_client_perform(client) != ESP_OK) break;
++            const auto now = esp_timer_get_time();
++            if (climate && now - climate->measuredAt >= climatePeriodUs) climate.reset();
++            if (!climate && now >= nextClimateSampleAt && now >= liveUntil && env_iii::uses_port_a()) {
++                const auto state = Application::GetInstance().GetDeviceState();
++                if (state == kDeviceStateIdle || state == kDeviceStateUnknown) {
++                    nextClimateSampleAt = now + climatePeriodUs;
++                    const auto reading = env_iii::read(env_iii::ReadMode::Background);
++                    if (reading.temperature_c || reading.relative_humidity_percent || reading.pressure_hpa) {
++                        if (!climateBootNonce) {
++                            uint64_t nonce;
++                            esp_fill_random(&nonce, sizeof(nonce));
++                            climateBootNonce = nonce;
++                        }
++                        climate = ClimateSample{.reading = reading, .measuredAt = now};
++                        std::snprintf(climate->id, sizeof(climate->id), "%016llx-%08lx",
++                                      static_cast<unsigned long long>(*climateBootNonce),
++                                      static_cast<unsigned long>(++climateSequence));
++                    }
++                }
++            }
++            const bool sentClimate = climate && now >= nextClimateSendAt && reportClimate(client, *climate);
++            if (sentClimate) nextClimateSendAt = now + climateRetryUs;
++            const auto pollResult = esp_http_client_perform(client);
++            // The HTTP client reuses its headers when acknowledging a camera or control command.
++            if (sentClimate) clearClimateHeaders(client);
++            if (pollResult != ESP_OK) break;
+             const int status = esp_http_client_get_status_code(client);
++            if (sentClimate && (status == 200 || status == 204) && strcmp(reply.climateAck, climate->id) == 0) {
++                climate.reset();
++            }
+             if (status == 204) {
+                 const auto now = esp_timer_get_time();
+                 if (reply.retrySeconds) {
+--- a/main/hal/env_iii.cpp
++++ b/main/hal/env_iii.cpp
+@@ -28,6 +28,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstdint>
++#include <mutex>
+ #include <driver/i2c_master.h>
+ #include <esp_log.h>
+ #include <freertos/FreeRTOS.h>
+@@ -42,6 +43,7 @@
+ constexpr uint8_t qmp6988_chip_id = 0x5c;
+ constexpr int timeout_ms = 20;
+ std::atomic_bool port_a_in_use{false};
++std::mutex port_a_mutex;
+ 
+ // Use the external controller for the duration of a reading. The board's
+ // display, touch and audio peripherals use the other I2C controller.
+@@ -185,15 +187,22 @@
+     return port_a_in_use.load();
+ }
+ 
+-Reading read()
++Reading read(ReadMode mode)
+ {
++    const bool background = mode == ReadMode::Background;
++    std::unique_lock lock(port_a_mutex, std::defer_lock);
++    if (background) {
++        if (!lock.try_lock()) return {};
++    } else {
++        lock.lock();
++    }
+     Reading reading;
+     PortA port;
+     uint8_t chip_id{};
+     if (!port.open() || i2c_master_probe(port.bus, qmp6988_address, timeout_ms) != ESP_OK ||
+         !port.add_device(qmp6988_address, port.pressure) ||
+         !read_registers(port.pressure, 0xd1, &chip_id, sizeof(chip_id)) || chip_id != qmp6988_chip_id) {
+-        ESP_LOGI(tag, "QMP6988 unavailable on Port A; check the ENV III connection");
++        if (!background) ESP_LOGI(tag, "QMP6988 unavailable on Port A; check the ENV III connection");
+         return reading;
+     }
+     port_a_in_use.store(true);
+@@ -213,9 +222,11 @@
+     if (humidity_started) read_sht30(port.humidity, reading);
+     if (pressure_started) read_qmp6988(port.pressure, calibration, reading);
+ 
+-    ESP_LOGI(tag, "Port A sample: temperature_c=%.2f humidity_percent=%.2f pressure_hpa=%.2f",
+-             reading.temperature_c.value_or(NAN), reading.relative_humidity_percent.value_or(NAN),
+-             reading.pressure_hpa.value_or(NAN));
++    if (!background) {
++        ESP_LOGI(tag, "Port A sample: temperature_c=%.2f humidity_percent=%.2f pressure_hpa=%.2f",
++                 reading.temperature_c.value_or(NAN), reading.relative_humidity_percent.value_or(NAN),
++                 reading.pressure_hpa.value_or(NAN));
++    }
+     return reading;
+ }
+ 
+--- a/main/hal/env_iii.h
++++ b/main/hal/env_iii.h
+@@ -10,7 +10,9 @@
+     std::optional<float> pressure_hpa;
+ };
+ 
+-Reading read();
++enum class ReadMode { Foreground, Background };
++
++Reading read(ReadMode mode = ReadMode::Foreground);
+ bool uses_port_a();
+ 
+ }  // namespace env_iii

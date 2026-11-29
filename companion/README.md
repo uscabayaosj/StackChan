@@ -53,6 +53,20 @@ Ask “When should I leave for my next appointment?” and give Saoirse the star
 
 Open **Saoirse → Leave on Time** to view the route, leave time and estimated arrival or cancel the reminder. **Saoirse alerts** sends the route to the iPhone and alerts you when it is time to leave. The Lock Screen alerts keep the appointment title and route inside the app. Saoirse rechecks TfL ten minutes before a future departure and can move the reminder earlier. The first build holds one plan at a time. Cancel and ask again after a calendar change. Apply the leave plan table in [companion-schema.sql](saoirse-server/companion-schema.sql) and grant the relay role access to it.
 
+## Room monitoring
+
+Open **Saoirse → Room Monitoring** for recent temperature, humidity and pressure from the connected ENV III. Set a one-time alert in the app or say “Tell me if this room stays below 18 degrees for half an hour.” Saoirse must be online with the sensor attached. A gap in temperature readings restarts the threshold timer. The relay keeps the latest two hours of readings, and alerts use the companion’s existing notification setting.
+
+## Reminders and notes
+
+Open **Saoirse → Reminders & Notes** to add, check off or delete saved items. Say “Make a note that the spare keys are in the desk” or “Remind me tomorrow at nine in the morning to charge the headphones.” Ask for your saved reminders to hear what’s pending. Saoirse uses her configured time zone and can schedule reminders up to 90 days ahead. The relay uses a private Vercel Queue for delivery while Saoirse is offline. Lock Screen alerts open the reminder in the companion.
+
+## Smart Home
+
+Smart Home controls selected Home Assistant light and switch entities through its authenticated HTTPS API. Set `SAOIRSE_HOME_ASSISTANT_URL` to the controller’s HTTPS origin and `SAOIRSE_HOME_ASSISTANT_TOKEN` as a relay secret, using a dedicated Home Assistant user. Set `SAOIRSE_HOME_ASSISTANT_DEVICES` to the explicit device list. For example, `[{"id":"light.desk_lamp","name":"desk lamp","dimmable":true},{"id":"switch.desk_outlet","name":"desk outlet"}]`. Include each approved P304M outlet separately. Matter devices can be shared with Home Assistant while they remain paired with Alexa.
+
+Open **Saoirse → Smart Home** or say “Turn off the desk outlet.” For a dimmable bulb, try “Dim the desk lamp to 30 percent.” Saoirse checks the device state after sending a command.
+
 ## Prepare Saoirse
 
 Build the [firmware patch](firmware/saoirse-companion.patch) against the StackChan `saoirse` branch at revision `88f806ee` with ESP-IDF 5.5.4. Use a clean copy. The firmware dependency setup applies the baseline Xiaozhi patch first.
@@ -72,6 +86,8 @@ patch --dry-run -p1 < /path/to/saoirse-card-theme.patch
 patch -p1 < /path/to/saoirse-card-theme.patch
 patch --dry-run -p1 < /path/to/saoirse-shutdown.patch
 patch -p1 < /path/to/saoirse-shutdown.patch
+patch --dry-run -p1 < /path/to/saoirse-climate-telemetry.patch
+patch -p1 < /path/to/saoirse-climate-telemetry.patch
 cp /path/to/plush-face/saoirse_plush.bin main/assets/
 cp /path/to/plush-face/saoirse_card_portrait.rgb565 main/assets/
 cp /path/to/plush-face/saoirse_goodbye.s16 main/assets/
@@ -93,6 +109,8 @@ Firmware 1.6.29 gives weather, transit, directions, definitions, calendar, remin
 
 Firmware 1.6.30 adds Saoirse’s goodbye to the side power button and automatic idle shutdown. Hold the power button next to USB-C until the farewell starts, then release it. Saoirse smiles, speaks “bye-bye” as the headset and side lights pulse blue, then closes her eyes and fades to black. The 24 kHz mono farewell is embedded in the app and plays offline. The firmware then asks the AXP2101 to power off.
 
+The [climate telemetry patch](firmware/saoirse-climate-telemetry.patch) brings the firmware to 1.6.31. After the startup probe or a voice sensor read detects the ENV III on Port A, Saoirse measures room temperature, humidity and pressure about once a minute while idle. Voice sessions and live camera viewing defer sampling. The paired companion check-in sends the readings that succeeded. The relay acknowledges the sample ID after accepting the reading, and a retry reuses that ID for up to one minute. Ask “Read the ENV III sensor” for a fresh spoken and on-screen reading at any time.
+
 To regenerate the sprites from the approved [source poses](firmware/plush-face/source.png), run `python3 companion/firmware/plush-face/render.py /path/to/output` with Pillow installed. Copy `saoirse_plush.bin` to `firmware/main/assets/` and `plush_frames.h` to `firmware/main/stackchan/avatar/skins/saoirse/`. To regenerate the embedded giggle, run `python3 companion/firmware/plush-face/render_giggle.py /path/to/saoirse_giggle.ogg` with FFmpeg and libopus installed.
 
 On boot and reconnect, Saoirse ranks compatible saved Wi-Fi networks and mesh access points by their measured signal. An exact tie can retain the saved preference. While idle, Saoirse checks every 45 seconds. If another saved access point is stronger, she checks again after five seconds before switching. Voice sessions and camera streams defer these background checks to preserve playback.
@@ -105,7 +123,13 @@ Camera work yields when a reply starts. After the reply, a new speech turn can s
 
 While **AI Agent** is on standby, Saoirse holds her head position until a manual command or another search moves it. The detector runs on the robot. Camera frames for centering stay in temporary memory and are cleared after each check. For conversation audio, the firmware aligns and combines the two microphones when it has a reliable delay estimate and runs WebRTC noise suppression. The wake detector keeps its existing microphone and echo reference. Say “face me” for a local speaker check or “face 20 degrees to your right” for a manual turn. The relay confirms an explicit turn only after the robot acknowledges it.
 
-Configure the new robot OTA URL as `https://saoirse.example.com/api/ota?k=YOUR_OTA_SECRET` using the existing Saoirse firmware configuration. If `ota_url` is already set in the robot’s saved settings, change that override as well. Make a backup and use your existing Saoirse app-partition update procedure to install the firmware. The robot learns the relay address on its next successful OTA check. Keep it powered and connected to Wi-Fi for away-from-home access. Open **AI Agent** on the robot to start the relay. Enable **Start AI Agent on boot** in the robot’s AI Agent settings to start it automatically after a restart.
+### Install the firmware
+
+Apply the relay’s database schema, then deploy from `companion/saoirse-server` so the relay can acknowledge climate samples. The `/api/ota` endpoint supplies connection settings. Configure the robot’s OTA URL as `https://saoirse.example.com/api/ota?k=YOUR_OTA_SECRET` in the local firmware settings. If `ota_url` is already set in the robot’s saved settings, update that override as well. The robot learns the relay address on its next successful OTA check.
+
+Build `build/stack-chan.bin` for the CoreS3 and keep the device-configured image in private storage. Identify the paired USB device and its active OTA slot. Back up the current app and OTA selection, use the existing app-partition update procedure to write the new image to the inactive slot, and verify flash readback before selecting it. Preserve the previous app slot for rollback. After boot, confirm the version and OTA validity, then check the paired relay receives fresh climate readings.
+
+Keep Saoirse powered and connected to Wi-Fi for away-from-home access. Open **AI Agent** on the robot to use voice features. Enable **Start AI Agent on boot** in the robot’s AI Agent settings to start voice after a restart.
 
 ## Use the companion
 

@@ -46,23 +46,13 @@ private struct CompanionTabs: View {
             case .directions(let routeID):
                 NotifiedDirectionsView(device: device, routeID: routeID)
             case .busWatch(let watchID):
-                NavigationStack {
-                    BusWatchView(device: device, notifiedWatchID: watchID)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { notifications.openedNotice = nil }
-                            }
-                        }
-                }
+                noticeSheet(BusWatchView(device: device, notifiedWatchID: watchID))
             case .leavePlan(let planID):
-                NavigationStack {
-                    LeavePlanView(device: device, notifiedPlanID: planID)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { notifications.openedNotice = nil }
-                            }
-                        }
-                }
+                noticeSheet(LeavePlanView(device: device, notifiedPlanID: planID))
+            case .roomMonitor(let ruleID):
+                noticeSheet(RoomMonitorView(device: device, notifiedRuleID: ruleID))
+            case .personalReminder(let reminderID):
+                noticeSheet(PersonalItemsView(device: device, notifiedReminderID: reminderID))
             }
         }
         .onChange(of: notifications.openedNotice?.id, initial: true) {
@@ -78,6 +68,16 @@ private struct CompanionTabs: View {
             await device.monitor { status in
                 if let routeID = arrivals.receive(status.directionsId) {
                     await notifications.alertForNewRoute(routeID)
+                }
+            }
+        }
+    }
+
+    private func noticeSheet<Content: View>(_ content: Content) -> some View {
+        NavigationStack {
+            content.toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { notifications.openedNotice = nil }
                 }
             }
         }
@@ -165,26 +165,18 @@ struct ControlView: View {
                         .id(routeID)
                         .id(device.pairing)
                 }
-                NavigationLink {
-                    BusWatchView(device: device)
-                } label: {
-                    Label("Bus Watch", systemImage: "bus")
-                        .font(.headline)
-                        .foregroundStyle(SaoirseTheme.action)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                        .background(SaoirseTheme.surface, in: .rect(cornerRadius: SaoirseTheme.radius))
+                VStack(spacing: 0) {
+                    featureLink("Bus Watch", icon: "bus", destination: BusWatchView(device: device))
+                    Divider().padding(.horizontal, 14)
+                    featureLink("Leave on Time", icon: "calendar.badge.clock", destination: LeavePlanView(device: device))
+                    Divider().padding(.horizontal, 14)
+                    featureLink("Room Monitoring", icon: "thermometer.medium", destination: RoomMonitorView(device: device))
+                    Divider().padding(.horizontal, 14)
+                    featureLink("Reminders & Notes", icon: "checklist", destination: PersonalItemsView(device: device))
+                    Divider().padding(.horizontal, 14)
+                    featureLink("Smart Home", icon: "house", destination: SmartHomeView(device: device))
                 }
-                NavigationLink {
-                    LeavePlanView(device: device)
-                } label: {
-                    Label("Leave on Time", systemImage: "calendar.badge.clock")
-                        .font(.headline)
-                        .foregroundStyle(SaoirseTheme.action)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                        .background(SaoirseTheme.surface, in: .rect(cornerRadius: SaoirseTheme.radius))
-                }
+                .background(SaoirseTheme.surface, in: .rect(cornerRadius: SaoirseTheme.radius))
                 if let feedback {
                     Label(feedback, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
                         .foregroundStyle(failed ? Color.red : Color.secondary)
@@ -244,6 +236,24 @@ struct ControlView: View {
                 if !Task.isCancelled, device.client == client { feedback = error.localizedDescription; failed = true }
             }
         }
+    }
+
+    private func featureLink<Content: View>(_ title: String, icon: String, destination: Content) -> some View {
+        NavigationLink(destination: destination) {
+            HStack(spacing: 12) {
+                Image(systemName: icon).frame(width: 24).accessibilityHidden(true)
+                Text(title).font(.headline)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.caption.bold())
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(SaoirseTheme.action)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(minHeight: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var moveButton: some View {

@@ -218,8 +218,12 @@ struct CompanionClient: Equatable {
     }()
 
     func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
-        let data = try await request(path, query: query)
+        let data = try await getData(path, query: query)
         return try Self.decode(data)
+    }
+
+    func getData(_ path: String, query: [URLQueryItem] = []) async throws -> Data {
+        try await request(path, query: query)
     }
 
     static func decode<T: Decodable>(_ data: Data) throws -> T {
@@ -229,8 +233,8 @@ struct CompanionClient: Equatable {
         catch { throw CompanionError.message("The relay sent an unexpected response. Check its version.") }
     }
 
-    func send(_ path: String, method: String, body: some Encodable) async throws -> Data {
-        try await request(path, method: method, body: JSONEncoder().encode(body))
+    func send(_ path: String, method: String, query: [URLQueryItem] = [], body: some Encodable) async throws -> Data {
+        try await request(path, method: method, query: query, body: JSONEncoder().encode(body))
     }
 
     func delete(_ path: String, query: [URLQueryItem] = []) async throws {

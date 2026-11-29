@@ -11,6 +11,10 @@ import type { BusWatchRequest } from './bus_watch_request.js';
 import { LeavePlans, type LeavePlanTick, type ScheduleLeavePlan } from './leave_plan.js';
 import { ICloudCalendar } from './icloud_calendar.js';
 import { ICloudDav } from './icloud_dav.js';
+import { HomeControls, type HomeRequest } from './home_control.js';
+import { formatPersonalDueAt, type PersonalRequest } from './personal_request.js';
+import { PersonalTasks, type PersonalReminderTick, type SchedulePersonalReminder } from './personal_tasks.js';
+import { readRoomSample, RoomMonitor, type RoomRuleInput } from './room_monitor.js';
 import type { Config } from './config.js';
 import {
   configuredProfile, controlAcknowledgement, controlReadings, defaultProfile, integer, json, maxJpeg, prefix, read, RequestError,
@@ -24,7 +28,7 @@ export interface RelayCache {
 }
 
 const pushEnvironments = { development: 'sandbox', production: 'production' } as const;
-type RelayJobs = { busWatch?: ScheduleBusWatch; leavePlan?: ScheduleLeavePlan };
+type RelayJobs = { busWatch?: ScheduleBusWatch; leavePlan?: ScheduleLeavePlan; personalReminder?: SchedulePersonalReminder };
 
 function keyPair() { return generateKeyPairSync('x25519'); }
 
@@ -57,6 +61,9 @@ export class CloudCompanion implements CompanionService {
   private readonly push = createDirectionsPushSender();
   private readonly watches: BusWatches;
   private readonly departurePlans: LeavePlans;
+  private readonly personal: PersonalTasks;
+  private readonly rooms: RoomMonitor;
+  private readonly home = HomeControls.fromEnvironment();
   readonly robotURL: string;
 
   constructor(
@@ -80,6 +87,10 @@ export class CloudCompanion implements CompanionService {
       push ? this.notify(registration => push.sendBusWatch(registration, watch)) : false);
     this.departurePlans = new LeavePlans(this.sql, jobs?.leavePlan, async plan =>
       push ? this.notify(registration => push.sendLeavePlan(registration, { ...plan, stage: 'reminder' })) : false);
+    this.personal = new PersonalTasks(this.sql, this.deviceId, jobs?.personalReminder, async reminder =>
+      push ? this.notify(registration => push.sendPersonalReminder(registration, reminder)) : false);
+    this.rooms = new RoomMonitor(this.sql, async rule =>
+      push ? this.notify(registration => push.sendRoomMonitor(registration, rule)) : false, this.defer);
   }
 
   static fromEnvironment(cfg: Config, cache?: RelayCache, defer?: (work: Promise<void>) => void,
@@ -265,6 +276,45 @@ export class CloudCompanion implements CompanionService {
     await this.departurePlans.check(tick);
   }
 
+  async checkPersonalReminder(tick: PersonalReminderTick): Promise<void> {
+    await this.personal.check(tick);
+  }
+
+  private async requireAlerts(message: string) {
+    if (!await this.hasPushRegistration()) throw new RequestError(409, message);
+  }
+
+  async personalAction(request: PersonalRequest, signal: AbortSignal): Promise<string> {
+    if (request.action === 'clarify') return request.message;
+    if (request.action === 'list') {
+      const { notes, reminders } = await this.personal.list();
+      const items = request.kind === 'note' ? notes :
+        reminders.filter(item => item.status === 'scheduled' || item.status === 'reminded');
+      if (!items.length) return request.kind === 'note' ? 'You have no saved notes.' : 'You have no pending reminders.';
+      const first = items[0];
+      const due = 'dueAt' in first && first.status === 'scheduled'
+        ? ' It’s due ' + formatPersonalDueAt(first.dueAt, this.cfg.deviceTz) + '.' : '';
+      const more = items.length > 1 ? ' The rest are in the companion app.' : '';
+      return `Your first ${request.kind} is “${first.text}”.${due}${more}`;
+    }
+    if (request.kind === 'reminder') await this.requireAlerts('Turn on Saoirse alerts in the companion app to set a reminder.');
+    await this.personal.create(request, signal);
+    return request.kind === 'note' ? 'I saved your note in the companion app.' :
+      `I’ll remind you ${formatPersonalDueAt(request.dueAt, this.cfg.deviceTz)}.`;
+  }
+
+  async setRoomRule(request: RoomRuleInput, signal: AbortSignal): Promise<string> {
+    await this.requireAlerts('Turn on Saoirse alerts in the companion app to monitor this room.');
+    signal.throwIfAborted();
+    const rule = await this.rooms.set(request);
+    const duration = rule.durationMinutes === 1 ? 'a minute' : `${rule.durationMinutes} minutes`;
+    return `I’ll alert your iPhone if the room stays ${rule.direction} ${rule.thresholdC} degrees Celsius for ${duration}.`;
+  }
+
+  async homeControl(request: HomeRequest, signal: AbortSignal): Promise<string> {
+    return this.home ? this.home.speak(request, signal) : 'Smart Home isn’t connected yet.';
+  }
+
   private async latestDirections(): Promise<DirectionsHandoff | null> {
     try { return activeDirections(await this.cache?.get(this.cacheKey + ':directions')); }
     catch { return null; }
@@ -315,14 +365,51 @@ export class CloudCompanion implements CompanionService {
           if (!await this.departurePlans.cancel(id)) throw new RequestError(409, 'This departure reminder is no longer scheduled.');
           return send(res, 204);
         }
+        case 'GET /personal-items':
+          return send(res, 200, await this.personal.list());
+        case 'POST /personal-items': {
+          const input = await json(req);
+          if (input.kind === 'reminder') await this.requireAlerts('Turn on Saoirse alerts in the companion app to set a reminder.');
+          return send(res, 201, await this.personal.create(input));
+        }
+        case 'PATCH /personal-items':
+          return send(res, 200, await this.personal.update(target.searchParams.get('id'), await json(req)));
+        case 'DELETE /personal-items':
+          await this.personal.remove(target.searchParams.get('id'));
+          return send(res, 204);
+        case 'GET /room-monitor':
+          return send(res, 200, await this.rooms.latest());
+        case 'PUT /room-monitor':
+          await this.requireAlerts('Turn on Saoirse alerts in the companion app to monitor this room.');
+          return send(res, 200, await this.rooms.set(await json(req)));
+        case 'DELETE /room-monitor': {
+          const id = target.searchParams.get('id');
+          if (!validWatchId(id)) throw new RequestError(400, 'Choose the room monitor to cancel.');
+          if (!await this.rooms.cancel(id)) throw new RequestError(409, 'This room monitor is no longer active.');
+          return send(res, 204);
+        }
+        case 'GET /smart-home':
+          return send(res, 200, { configured: !!this.home, devices: await this.home?.list(AbortSignal.timeout(6500)) ?? [] });
+        case 'POST /smart-home':
+          if (!this.home) throw new RequestError(503, 'Smart Home isn’t connected yet.');
+          return send(res, 200, await this.home.apply(await json(req), AbortSignal.timeout(6500)));
         case 'GET /notifications':
           return send(res, 200, { environments: Object.entries(pushEnvironments)
             .filter(([, environment]) => this.push?.supports(environment)).map(([environment]) => environment) });
         case 'POST /notifications':
           await this.setNotifications(await json(req));
           return send(res, 204);
-        case 'GET /robot/poll':
+        case 'GET /robot/poll': {
+          const sample = readRoomSample(req.headers);
+          if (sample) {
+            try {
+              res.setHeader('X-Saoirse-Climate-Ack', await this.rooms.accept(sample));
+            } catch {
+              console.warn('[companion] room sample was not acknowledged');
+            }
+          }
           return await this.poll(controlReadings(req), res);
+        }
         case 'POST /robot/result':
           return await this.result(req, res);
         case 'POST /command':

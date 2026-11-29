@@ -46,6 +46,26 @@ function utter(s: Session, env: ReturnType<typeof makeEnv>) {
 
 const hello = JSON.stringify({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
 
+it('routes paired companion utility turns directly and keeps saved note content out of chat and archives', async () => {
+  const env = makeEnv();
+  env.deps.transcribe = async () => 'Make a note that the spare key is in the desk.';
+  const chat = vi.spyOn(env.deps, 'chat');
+  const archive = env.deps.archiveTurn = vi.fn();
+  const save = env.deps.personalAction = vi.fn<NonNullable<SessionDeps['personalAction']>>(async () => 'I saved your note.');
+  const history: ConstructorParameters<typeof Session>[3] = [];
+  const session = new Session(env.socket, env.deps, 'companion-utilities', history);
+  await session.handleText(hello);
+  await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+  utter(session, env);
+  await session.drain();
+  expect(save).toHaveBeenCalledWith({ action: 'create', kind: 'note', text: 'the spare key is in the desk.' }, expect.any(AbortSignal));
+  expect(env.sent).toContainEqual(expect.objectContaining({ type: 'stt', text: 'Saoirse controls' }));
+  expect(env.logs.join(' ')).not.toContain('spare key');
+  expect(chat).not.toHaveBeenCalled();
+  expect(archive).not.toHaveBeenCalled();
+  expect(history).toHaveLength(0);
+});
+
 describe('Private departure planning', () => {
   async function setup() {
     const env = makeEnv();

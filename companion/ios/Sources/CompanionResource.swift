@@ -1,0 +1,53 @@
+import Foundation
+import Observation
+
+@MainActor @Observable
+final class CompanionResource<Value: Decodable> {
+    let path: String
+    private(set) var value: Value?
+    private(set) var problem: String?
+    var updating: Bool { updateID != nil }
+    private var client: CompanionClient?
+    private var revision = 0
+    private var updateID: UUID?
+
+    init(_ path: String) { self.path = path }
+
+    func refresh(using client: CompanionClient?) async {
+        if self.client != client {
+            revision += 1
+            value = nil
+            problem = nil
+            updateID = nil
+            self.client = client
+        }
+        guard let client, !updating else { return }
+        await read(using: client)
+    }
+
+    func perform(using client: CompanionClient?, _ operation: (CompanionClient) async throws -> Void) async throws {
+        guard let client, client == self.client else { throw CompanionError.message("Open this page again to connect to Saoirse.") }
+        guard !updating else { throw CompanionError.message("Wait for the current update to finish.") }
+        let update = UUID()
+        updateID = update
+        revision += 1
+        problem = nil
+        defer { if updateID == update { updateID = nil } }
+        try await operation(client)
+        if updateID == update { await read(using: client) }
+    }
+
+    private func read(using client: CompanionClient) async {
+        revision += 1
+        let requestedAt = revision
+        do {
+            let response = try await client.getData(path)
+            guard !Task.isCancelled, client == self.client, requestedAt == revision else { return }
+            value = try CompanionClient.decode(response)
+            problem = nil
+        } catch {
+            guard !Task.isCancelled, client == self.client, requestedAt == revision else { return }
+            problem = error.localizedDescription
+        }
+    }
+}

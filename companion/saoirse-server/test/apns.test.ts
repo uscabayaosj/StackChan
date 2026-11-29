@@ -28,6 +28,20 @@ function mockResponse(status?: number) {
 
 beforeEach(() => http2.connect.mockReset());
 
+it.each([
+  ['sendRoomMonitor', 'room-monitor', 'ruleId', 'Room temperature alert.'],
+  ['sendPersonalReminder', 'personal-reminder', 'reminderId', 'You have a reminder due.'],
+] as const)('keeps %s notification content private', async (method, kind, idKey, body) => {
+  const { open, end } = mockResponse(200);
+  const id = '4bde5129-6a92-4a37-b924-44fc8c7a7541';
+  const notice = { id, expiresAt: Date.now() + 120_000, text: 'private detail', thresholdC: 19.5 };
+  expect(await createDirectionsPushSender(env)![method](registration, notice)).toBe('sent');
+  expect(open.mock.calls[0][0]['apns-collapse-id']).toBe(kind + ':' + id);
+  expect(JSON.parse(end.mock.calls[0][0])).toEqual({
+    aps: { alert: { title: 'Saoirse', body }, sound: 'default' }, kind, [idKey]: id,
+  });
+});
+
 describe('Leave on Time alerts', () => {
   const id = '4bde5129-6a92-4a37-b924-44fc8c7a7541';
 

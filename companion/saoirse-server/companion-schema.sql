@@ -70,4 +70,47 @@ CREATE TABLE IF NOT EXISTS companion_leave_plan (
   claimed_at bigint
 );
 
+CREATE TABLE IF NOT EXISTS companion_notes (
+  owner text NOT NULL,
+  id uuid NOT NULL,
+  text text NOT NULL CHECK (char_length(text) BETWEEN 1 AND 500),
+  created_at bigint NOT NULL,
+  updated_at bigint NOT NULL,
+  PRIMARY KEY (owner, id)
+);
+
+CREATE TABLE IF NOT EXISTS companion_reminders (
+  owner text NOT NULL,
+  id uuid NOT NULL,
+  text text NOT NULL CHECK (char_length(text) BETWEEN 1 AND 500),
+  created_at bigint NOT NULL,
+  due_at bigint NOT NULL CHECK (due_at > created_at),
+  state text NOT NULL CHECK (state IN ('scheduled','sending','reminded','completed','cancelled','failed')),
+  claimed_at bigint,
+  PRIMARY KEY (owner, id)
+);
+
+CREATE TABLE IF NOT EXISTS companion_room_samples (
+  id text PRIMARY KEY,
+  at bigint NOT NULL,
+  temperature_c double precision CHECK (temperature_c BETWEEN -50 AND 125),
+  humidity_percent double precision CHECK (humidity_percent BETWEEN 0 AND 100),
+  pressure_hpa double precision CHECK (pressure_hpa BETWEEN 300 AND 1200),
+  CHECK (temperature_c IS NOT NULL OR humidity_percent IS NOT NULL OR pressure_hpa IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS companion_room_samples_recent ON companion_room_samples (at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS companion_room_rule (
+  slot boolean PRIMARY KEY DEFAULT true CHECK (slot),
+  id uuid NOT NULL,
+  direction text NOT NULL CHECK (direction IN ('below','above')),
+  threshold_c double precision NOT NULL CHECK (threshold_c BETWEEN -30 AND 60),
+  duration_minutes integer NOT NULL CHECK (duration_minutes BETWEEN 1 AND 120),
+  state text NOT NULL CHECK (state IN ('watching','sending','notified','cancelled','failed')),
+  created_at bigint NOT NULL,
+  since bigint,
+  last_at bigint,
+  claimed_at bigint
+);
+
 COMMIT;

@@ -12,8 +12,11 @@ export interface DirectionsPushSender {
     watch: { id: string; expiresAt: number; line: string; expectedAt: number }): Promise<PushResult>;
   sendLeavePlan(registration: PushRegistration,
     plan: { id: string; expiresAt: number; stage: 'ready' | 'reminder' }): Promise<PushResult>;
+  sendRoomMonitor(registration: PushRegistration, rule: { id: string; expiresAt: number }): Promise<PushResult>;
+  sendPersonalReminder(registration: PushRegistration, reminder: { id: string; expiresAt: number }): Promise<PushResult>;
 }
 
+const validAlertId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const HOSTS = {
   sandbox: 'https://api.sandbox.push.apple.com',
   production: 'https://api.push.apple.com',
@@ -98,7 +101,8 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
     expiresAt: number;
     collapseId: string;
     body: string;
-    data: { kind: 'directions'; routeId: string } | { kind: 'bus-watch'; watchId: string } | { kind: 'leave-plan'; planId: string };
+    data: { kind: 'directions'; routeId: string } | { kind: 'bus-watch'; watchId: string } | { kind: 'leave-plan'; planId: string } |
+      { kind: 'room-monitor'; ruleId: string } | { kind: 'personal-reminder'; reminderId: string };
   }): Promise<PushResult> {
     const token = tokens[registration.environment];
     if (!token || !/^(?:[0-9a-f]{2}){1,256}$/i.test(registration.token) ||
@@ -142,12 +146,30 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
       });
     },
     async sendLeavePlan(registration, plan) {
-      if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(plan.id)) return 'unavailable';
+      if (!validAlertId.test(plan.id)) return 'unavailable';
       return sendAlert(registration, {
         expiresAt: plan.expiresAt,
         collapseId: `leave-${plan.stage}:${plan.id}`,
         body: plan.stage === 'ready' ? 'Your travel plan is ready.' : 'It’s time to leave.',
         data: { kind: 'leave-plan', planId: plan.id },
+      });
+    },
+    async sendRoomMonitor(registration, rule) {
+      if (!validAlertId.test(rule.id)) return 'unavailable';
+      return sendAlert(registration, {
+        expiresAt: rule.expiresAt,
+        collapseId: 'room-monitor:' + rule.id,
+        body: 'Room temperature alert.',
+        data: { kind: 'room-monitor', ruleId: rule.id },
+      });
+    },
+    async sendPersonalReminder(registration, reminder) {
+      if (!validAlertId.test(reminder.id)) return 'unavailable';
+      return sendAlert(registration, {
+        expiresAt: reminder.expiresAt,
+        collapseId: 'personal-reminder:' + reminder.id,
+        body: 'You have a reminder due.',
+        data: { kind: 'personal-reminder', reminderId: reminder.id },
       });
     },
   };

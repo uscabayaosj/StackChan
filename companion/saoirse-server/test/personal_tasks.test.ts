@@ -1,0 +1,103 @@
+import type { NeonQueryFunction } from '@neondatabase/serverless';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PersonalTasks, readPersonalReminderTick } from '../src/personal_tasks.js';
+
+const now = Date.parse('2026-11-29T12:00:00Z');
+const owner = 'test-owner';
+const id = '25732c42-7b4b-42d2-8f15-617ff10007bb';
+const tick = { id, step: 0 };
+const minute = 60_000;
+const day = 24 * 60 * minute;
+
+function setup() {
+  const transaction = vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>[][]>>();
+  const sql = Object.assign(vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>[]>>().mockResolvedValue([]), { transaction });
+  const schedule = vi.fn(async () => {});
+  const remind = vi.fn(async () => true);
+  const tasks = new PersonalTasks(sql as unknown as NeonQueryFunction<false, false>, owner, schedule, remind);
+  return { sql, transaction, schedule, remind, tasks };
+}
+
+function reminder(dueAt = now - minute, state = 'scheduled') {
+  return { id, text: 'Take the adapter', dueAt, createdAt: now - day, state, claimedAt: null };
+}
+
+describe('durable personal items', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(now); });
+  afterEach(() => vi.useRealTimers());
+
+  it('saves notes under the owner without scheduling and refuses invalid input', async () => {
+    const { sql, transaction, schedule, tasks } = setup();
+    transaction.mockResolvedValueOnce([[], [{ id }]]);
+    await expect(tasks.create({ kind: 'note', text: ' Bring batteries\nAnd a charger ' })).resolves.toMatchObject({
+      text: 'Bring batteries\nAnd a charger', createdAt: now, updatedAt: now,
+    });
+    expect(sql.mock.calls[0]).toContain('saoirse-personal:' + owner);
+    expect(sql.mock.calls[1]).toContain(owner);
+    expect(schedule).not.toHaveBeenCalled();
+    await expect(tasks.create({ kind: 'note', text: 'bad\0note' })).rejects.toMatchObject({ status: 400 });
+    await expect(tasks.create({ kind: 'reminder', text: 'Past', dueAt: now })).rejects.toMatchObject({ status: 400 });
+    expect(transaction).toHaveBeenCalledOnce();
+  });
+
+  it('schedules a reminder through bounded queue steps and requeues before it is due', async () => {
+    const { sql, transaction, schedule, remind, tasks } = setup();
+    const distantDue = now + 30 * day;
+    transaction.mockResolvedValueOnce([[], [{ id }]]);
+    const created = await tasks.create({ kind: 'reminder', text: 'Renew permit', dueAt: distantDue });
+    expect(created).toMatchObject({ dueAt: distantDue, status: 'scheduled' });
+    expect(schedule).toHaveBeenCalledWith({ id: created.id, step: 0 }, 6 * 86_400, now + 6 * day + 15 * minute);
+    sql.mockResolvedValueOnce([reminder(distantDue)]);
+    await tasks.check(tick);
+    expect(schedule).toHaveBeenLastCalledWith({ id, step: 1 }, 6 * 86_400, now + 6 * day + 15 * minute);
+    expect(remind).not.toHaveBeenCalled();
+  });
+
+  it('only delivers from the worker that claims the due reminder', async () => {
+    const { sql, remind, tasks } = setup();
+    sql.mockResolvedValueOnce([reminder()]).mockResolvedValueOnce([reminder()])
+      .mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    await Promise.all([tasks.check(tick), tasks.check(tick)]);
+    expect(remind).toHaveBeenCalledOnce();
+    expect(remind).toHaveBeenCalledWith({ id, expiresAt: now + 14 * minute });
+    expect(sql.mock.calls[4]).toContain('reminded');
+    expect(sql.mock.calls.every(call => call.includes(owner))).toBe(true);
+  });
+
+  it('leaves completed or cancelled reminders alone and expires late alerts', async () => {
+    const { sql, remind, schedule, tasks } = setup();
+    sql.mockResolvedValueOnce([reminder(now - minute, 'completed')]);
+    sql.mockResolvedValueOnce([reminder(now - minute, 'cancelled')]);
+    sql.mockResolvedValueOnce([reminder(now - 16 * minute)]);
+    await tasks.check(tick);
+    await tasks.check(tick);
+    await tasks.check(tick);
+    expect(sql.mock.calls[3][0]).toEqual(expect.arrayContaining([expect.stringContaining("SET state = 'failed'")]));
+    expect(remind).not.toHaveBeenCalled();
+    expect(schedule).not.toHaveBeenCalled();
+    expect(readPersonalReminderTick({ id, step: 18 })).toBeUndefined();
+  });
+
+  it('marks an unconfirmed queue send as failed and does not acknowledge creation', async () => {
+    const { sql, transaction, schedule, tasks } = setup();
+    transaction.mockResolvedValueOnce([[], [{ id }]]);
+    const controller = new AbortController();
+    schedule.mockImplementationOnce(async () => { controller.abort(); });
+    await expect(tasks.create({ kind: 'reminder', text: 'Adapter', dueAt: now + minute }, controller.signal))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(sql.mock.calls[2][0]).toEqual(expect.arrayContaining([expect.stringContaining("SET state = 'failed'")]));
+  });
+
+  it('edits notes, completes reminders and reports an in-progress send before deletion', async () => {
+    const { sql, tasks } = setup();
+    const changed = { id, text: 'Bring a spare battery', createdAt: now - day, updatedAt: now };
+    sql.mockResolvedValueOnce([changed]);
+    await expect(tasks.update(id, { text: 'Bring a spare battery' })).resolves.toEqual(changed);
+    sql.mockResolvedValueOnce([reminder(now - minute, 'completed')]);
+    await expect(tasks.update(id, { status: 'completed' })).resolves.toMatchObject({ status: 'completed' });
+    sql.mockResolvedValueOnce([]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ ...reminder(now - minute, 'sending'), claimedAt: now }]);
+    await expect(tasks.remove(id)).rejects.toMatchObject({ status: 409 });
+    expect(sql.mock.calls.every(call => call.includes(owner))).toBe(true);
+  });
+});

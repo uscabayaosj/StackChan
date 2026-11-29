@@ -19,6 +19,10 @@ import type { ServerTool } from './server_tools.js';
 import { asksAboutCalendar, CalendarConversation } from './calendar_conversation.js';
 import type { CalendarChange, ICloudCalendar } from './icloud_calendar.js';
 import { makeLiveCard, type LiveCard, type LiveCardItem } from './live_cards.js';
+import { RequestError } from './companion.js';
+import { parseHomeRequest, type HomeRequest } from './home_control.js';
+import { parsePersonalRequest, type PersonalRequest } from './personal_request.js';
+import { parseRoomRequest, type RoomRuleInput } from './room_monitor.js';
 
 export interface SessionSocket {
   sendText(json: object): void;
@@ -33,6 +37,9 @@ export interface SessionDeps {
   publishDirections?: (route: DirectionsRoute) => void | Promise<void>;
   startBusWatch?: (request: BusWatchRequest, signal: AbortSignal) => Promise<string>;
   planDeparture?: (origin: string, signal: AbortSignal) => Promise<string>;
+  personalAction?: (request: PersonalRequest, signal: AbortSignal) => Promise<string>;
+  setRoomRule?: (request: RoomRuleInput, signal: AbortSignal) => Promise<string>;
+  homeControl?: (request: HomeRequest, signal: AbortSignal) => Promise<string>;
   config: Config;
   codec: OpusCodec;
   /** Each call gets the turn's signal: aborted on barge-in (`abort`) and when the socket closes. */
@@ -416,6 +423,10 @@ export class Session {
     const now = this.deps.now();
     const assistantTask = assistantRequest(text) ?? (now < this.assistantFollowUpUntil ? text : undefined);
     this.assistantFollowUpUntil = -Infinity;
+    const personalRequest = this.deps.personalAction && parsePersonalRequest(text, now, this.deps.config.deviceTz);
+    const roomRequest = this.deps.setRoomRule && parseRoomRequest(text);
+    const homeRequest = this.deps.homeControl && parseHomeRequest(text);
+    const privateUtility = !!(personalRequest || roomRequest || homeRequest);
     const calendarName = this.deps.config.iCloudCalendar?.name;
     const leaveRequest = parseLeaveRequest(assistantTask ?? text) ??
       (assistantTask === undefined && now < this.departureOriginUntil && !asksAboutCalendar(text, calendarName) &&
@@ -423,8 +434,11 @@ export class Session {
     this.departureOriginUntil = -Infinity;
     const assistantCalendar = assistantTask !== undefined && asksAboutCalendar(assistantTask, calendarName);
     let calendar = !leaveRequest && assistantTask === undefined && this.calendar?.accepts(text, now) ? this.calendar : undefined;
-    this.deps.log(leaveRequest || calendar || assistantCalendar || !this.deps.config.logConversation ? heard : `${heard}: "${text}"`);
-    this.socket.sendText({ session_id: this.sessionId, type: 'stt', text: leaveRequest ? 'Departure planning' : text });
+    this.deps.log(privateUtility || leaveRequest || calendar || assistantCalendar || !this.deps.config.logConversation ? heard : `${heard}: "${text}"`);
+    this.socket.sendText({
+      session_id: this.sessionId, type: 'stt',
+      text: privateUtility ? 'Saoirse controls' : leaveRequest ? 'Departure planning' : text,
+    });
     const definitionRequest = /\b(?:define|definition of|meaning of|what (?:does|do|did)\b[^?]*\bmean)\b/i.test(text);
     const transport = parseRailRequest(text) ?? parseBusRequest(text, this.lastTransport);
     let busReply = transport?.mode === 'bus' || /\b(?:bus|buses)\b/i.test(text) ||
@@ -527,6 +541,28 @@ export class Session {
     let calendarChange: CalendarChange | undefined;
     let assistantDirectionsCard: LiveCard | undefined;
     try {
+      if (privateUtility) {
+        replyRoute = 'Saoirse controls';
+        busReply = false;
+        this.lastTransport = undefined;
+        this.directionsQuestion = undefined;
+        this.calendar?.reset();
+        try {
+          full = await callWithDeadline('Saoirse controls', 9000, signal, async s => {
+            if (personalRequest && this.deps.personalAction) return this.deps.personalAction(personalRequest, s);
+            if (roomRequest && this.deps.setRoomRule) return this.deps.setRoomRule(roomRequest, s);
+            if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);
+            return 'This control is unavailable on this connection.';
+          });
+        } catch (error) {
+          if (signal.aborted) return;
+          full = error instanceof RequestError ? error.message : 'I couldn’t confirm that request. Check the companion app before trying again.';
+        }
+        if (signal.aborted || this.abortRequested) return;
+        await flushText();
+        completed = !this.abortRequested;
+        return;
+      }
       if (leaveRequest) {
         replyRoute = 'departure plan';
         busReply = false;
@@ -872,13 +908,15 @@ export class Session {
         completed = !this.abortRequested;
       }
     } catch (err) {
-      if ((calendar || leaveRequest) && this.abortRequested) return;
-      if (calendar || leaveRequest) this.deps.log(leaveRequest ? 'departure plan reply failed' : 'iCloud Calendar reply failed');
+      const privateReply = calendar || leaveRequest || privateUtility;
+      if (privateReply && this.abortRequested) return;
+      if (privateReply) this.deps.log(privateUtility ? 'Saoirse controls reply failed' :
+        leaveRequest ? 'departure plan reply failed' : 'iCloud Calendar reply failed');
       if (!ttsStarted && !this.abortRequested && this.socket.isOpen) {
-        if (!calendar && !leaveRequest) this.deps.log(`reply failed before speech: ${(err as Error).message}`);
+        if (!privateReply) this.deps.log(`reply failed before speech: ${(err as Error).message}`);
         this.socket.sendText({ session_id: this.sessionId, type: 'llm', emotion: 'neutral', text: '' });
         await speak("I couldn't finish that reply. Could you ask me again?");
-      } else if (!calendar && !leaveRequest) {
+      } else if (!privateReply) {
         throw err;
       }
     } finally {
@@ -902,8 +940,8 @@ export class Session {
       const reply = completed && !busReply ? full.trim() : spoken.join(' ');
       if (calendarChange && completed && !this.abortRequested && this.socket.isOpen) calendar?.stage(calendarChange, this.deps.now());
       if (userMessage && liveLookups.length) userMessage.liveLookups = liveLookups;
-      if (reply && !calendar && !assistantCalendar && !leaveRequest) this.history.push({ role: 'assistant', content: reply });
-      if (!calendar && !leaveRequest && userMessage && this.deps.archiveTurn) {
+      if (reply && !calendar && !assistantCalendar && !leaveRequest && !privateUtility) this.history.push({ role: 'assistant', content: reply });
+      if (!calendar && !leaveRequest && !privateUtility && userMessage && this.deps.archiveTurn) {
         try { await this.deps.archiveTurn(this.sessionId, now, text, reply); }
         catch { this.deps.log('companion could not archive conversation turn'); }
       }
