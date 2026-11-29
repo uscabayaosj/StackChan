@@ -1,6 +1,6 @@
 import type { ServerTool } from './server_tools.js';
 import { spokenTime } from './clock.js';
-import { ELMS_ROAD, ELMS_ROAD_STOPS, LOCAL_RAIL_STATIONS } from './transport_request.js';
+import { ELMS_ROAD, elmsRoadStopForLetter, LOCAL_RAIL_STATIONS, TFL_STOP_POINT_URL } from './transport_request.js';
 
 export interface LiveCard {
   title: string;
@@ -149,9 +149,9 @@ export function transportTool(fetchImpl: typeof fetch, darwinAuthorization?: str
         }], destination ? { subtitle: `Calling at ${callingAt}` } : {}), summary);
       }
 
-      const root = 'https://api.tfl.gov.uk/StopPoint';
+      const root = TFL_STOP_POINT_URL;
       const localStop = mode === 'bus' && stop.toLowerCase() === ELMS_ROAD.toLowerCase()
-        ? Object.values(ELMS_ROAD_STOPS).find(stop => stop.letter.toLowerCase() === letter)
+        ? elmsRoadStopForLetter(letter)
         : undefined;
       const direct = /^(?:[0-9][A-Z0-9]{7,14}|HUB[A-Z0-9]{3})$/i.test(stop);
       const busCode = mode === 'bus' && /^\d{5}$/.test(stop);

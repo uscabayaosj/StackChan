@@ -11,9 +11,9 @@ struct SaoirseApp: App {
 
 private struct CompanionTabs: View {
     @State private var device = CompanionState(clearNotificationRegistration: { client in
-        try await RouteNotifications.shared.clearRegistration(using: client)
+        try await CompanionNotifications.shared.clearRegistration(using: client)
     })
-    @State private var notifications = RouteNotifications.shared
+    @State private var notifications = CompanionNotifications.shared
     @State private var pairing = false
     @State private var tab = 0
     @Environment(\.scenePhase) private var scenePhase
@@ -41,11 +41,23 @@ private struct CompanionTabs: View {
             .tabItem { Label("Settings", systemImage: "gearshape") }.tag(3)
         }
         .sheet(isPresented: $pairing) { PairingView(device: device) }
-        .sheet(item: $notifications.openedRoute) { notice in
-            NotifiedDirectionsView(device: device, routeID: notice.routeID)
+        .sheet(item: $notifications.openedNotice) { notice in
+            switch notice.destination {
+            case .directions(let routeID):
+                NotifiedDirectionsView(device: device, routeID: routeID)
+            case .busWatch(let watchID):
+                NavigationStack {
+                    BusWatchView(device: device, notifiedWatchID: watchID)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { notifications.openedNotice = nil }
+                            }
+                        }
+                }
+            }
         }
-        .onChange(of: notifications.openedRoute?.id, initial: true) {
-            if notifications.openedRoute != nil { tab = 0 }
+        .onChange(of: notifications.openedNotice?.id, initial: true) {
+            if notifications.openedNotice != nil { tab = 0 }
         }
         .tint(SaoirseTheme.action)
         .task(id: scenePhase == .active ? device.pairing : nil) {
@@ -143,6 +155,16 @@ struct ControlView: View {
                     LatestDirectionsView(device: device, routeID: routeID)
                         .id(routeID)
                         .id(device.pairing)
+                }
+                NavigationLink {
+                    BusWatchView(device: device)
+                } label: {
+                    Label("Bus Watch", systemImage: "bus")
+                        .font(.headline)
+                        .foregroundStyle(SaoirseTheme.action)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                        .background(SaoirseTheme.surface, in: .rect(cornerRadius: SaoirseTheme.radius))
                 }
                 if let feedback {
                     Label(feedback, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")

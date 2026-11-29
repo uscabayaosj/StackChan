@@ -46,6 +46,56 @@ function utter(s: Session, env: ReturnType<typeof makeEnv>) {
 
 const hello = JSON.stringify({ type: 'hello', version: 1, transport: 'websocket', audio_params: { format: 'opus', sample_rate: 16000, channels: 1, frame_duration: 60 } });
 
+describe('Bus watch voice commands', () => {
+  async function ask(env: ReturnType<typeof makeEnv>, text: string) {
+    env.deps.transcribe = async () => text;
+    const session = new Session(env.socket, env.deps, 'bus-watch-voice');
+    await session.handleText(hello);
+    await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+    utter(session, env);
+    await session.drain();
+    return env.sent.filter(message => message.state === 'sentence_start').map(message => message.text);
+  }
+
+  it.each(['', 'Work this out. '])('starts a supported watch before the model for prefix %j', async prefix => {
+    const env = makeEnv();
+    const status = 'I’ll watch Elms Road Stop C for 30 minutes and alert your iPhone five minutes before the next bus.';
+    const start = env.deps.startBusWatch = vi.fn(async () => status);
+    const chat = vi.spyOn(env.deps, 'chat');
+    expect(await ask(env, `${prefix}Watch Stop C at Elms Road and tell me when the next bus is five minutes away.`)).toEqual([status]);
+    expect(start).toHaveBeenCalledOnce();
+    expect(start).toHaveBeenCalledWith({ stopLetter: 'C', leadMinutes: 5 }, expect.any(AbortSignal));
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('asks for a supported stop and lead time without starting a watch', async () => {
+    const env = makeEnv();
+    const start = env.deps.startBusWatch = vi.fn();
+    const reply = await ask(env, 'Watch Stop D at Elms Road and let me know when the next bus is five minutes away.');
+    expect(reply[0]).toContain('Elms Road Stop C or J');
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  it('does not start watches for ordinary live arrivals', async () => {
+    const env = makeEnv();
+    const start = env.deps.startBusWatch = vi.fn();
+    const summary = 'The next bus is due in six minutes.';
+    const run = vi.fn<NonNullable<SessionDeps['serverTools']>[number]['run']>(async (_args, _signal, display) => {
+      display?.({ kind: 'bus', title: 'Elms Road', rows: ['6 min'], source: 'TfL' }, summary);
+      return summary;
+    });
+    env.deps.serverTools = [{
+      spec: { type: 'function', function: { name: 'get_london_departures', description: '', parameters: {} } },
+      timeoutMs: 1000, run,
+    }];
+    expect(await ask(env, 'When is the next northbound bus arriving?')).toEqual([summary]);
+    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith({ mode: 'bus', stop: 'Elms Road / Windmill on the Common', letter: 'C' },
+      expect.any(AbortSignal), expect.any(Function));
+    expect(start).not.toHaveBeenCalled();
+  });
+});
+
 describe('Assistant mode', () => {
   async function startListening(session: Session) {
     await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));

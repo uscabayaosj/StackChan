@@ -18,6 +18,7 @@
     "@js-temporal/polyfill": "0.5.1",
     "@neondatabase/serverless": "^1.2.1",
     "@vercel/functions": "^3.11.4",
+    "@vercel/queue": "0.11.0",
     "@xmldom/xmldom": "0.9.12",
     "ical.js": "2.2.1",
     "opusscript": "^0.1.1",
@@ -25,6 +26,12 @@
   },
   "optionalDependencies": {
     "@discordjs/opus": "^0.10.0"
+  },
+  "overrides": {
+    "@vercel/queue": {
+      "@vercel/oidc": "5.0.0",
+      "minimatch": "11.0.9"
+    }
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

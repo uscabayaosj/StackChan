@@ -3,13 +3,13 @@ import UIKit
 import UserNotifications
 
 @MainActor @Observable
-final class RouteNotifications {
+final class CompanionNotifications {
     enum Status: Equatable {
         case off, checking, blocked, foreground, registered, failed(String)
     }
 
-    static let shared = RouteNotifications()
-    var openedRoute: RouteNotice?
+    static let shared = CompanionNotifications()
+    var openedNotice: CompanionNotice?
     private(set) var enabled: Bool
     private(set) var status: Status = .off
     private(set) var changing = false
@@ -69,7 +69,7 @@ final class RouteNotifications {
         if mayBeRegistered { try await removeRegistration(using: client) }
         self.client = nil
         status = .off
-        openedRoute = nil
+        openedNotice = nil
         center.removeAllPendingNotificationRequests()
         center.removeAllDeliveredNotifications()
     }
@@ -171,23 +171,23 @@ final class SaoirseAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
-        Task { await RouteNotifications.shared.didRegister(token) }
+        Task { await CompanionNotifications.shared.didRegister(token) }
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
-        RouteNotifications.shared.didFailToRegister()
+        CompanionNotifications.shared.didFailToRegister()
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        guard RouteNotice(userInfo: notification.request.content.userInfo) != nil,
-              await RouteNotifications.shared.enabled else { return [] }
+        guard CompanionNotice(userInfo: notification.request.content.userInfo) != nil,
+              await CompanionNotifications.shared.enabled else { return [] }
         return [.banner, .list, .sound]
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-              let notice = RouteNotice(userInfo: response.notification.request.content.userInfo) else { return }
-        await MainActor.run { RouteNotifications.shared.openedRoute = notice }
+              let notice = CompanionNotice(userInfo: response.notification.request.content.userInfo) else { return }
+        await MainActor.run { CompanionNotifications.shared.openedNotice = notice }
     }
 }

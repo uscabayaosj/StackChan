@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     let device: CompanionState
-    let notifications: RouteNotifications
+    let notifications: CompanionNotifications
     let pair: () -> Void
     @State private var unpairing = false
     @State private var removingPairing = false
@@ -25,7 +25,7 @@ struct SettingsView: View {
             }
             .listRowBackground(SaoirseTheme.surface)
             Section {
-                Toggle("Route alerts", systemImage: "bell", isOn: Binding(get: { notifications.enabled }, set: { enabled in
+                Toggle("Saoirse alerts", systemImage: "bell", isOn: Binding(get: { notifications.enabled }, set: { enabled in
                     guard let client = device.client else { return }
                     Task { await notifications.setEnabled(enabled, using: client) }
                 }))
@@ -49,9 +49,9 @@ struct SettingsView: View {
                 Text("Notifications")
             } footer: {
                 if notifications.status == .foreground {
-                    Text("Alerts appear while the companion app is open. This build needs push setup for lock-screen delivery.")
+                    Text("Directions alerts appear while the companion app is open. Bus Watch alerts require push setup.")
                 } else {
-                    Text("Get an alert when Saoirse sends directions. Tap it to open the route.")
+                    Text("Get directions and Bus Watch arrival alerts. Tap an alert to open its details.")
                 }
             }
             .listRowBackground(SaoirseTheme.surface)

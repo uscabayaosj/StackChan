@@ -41,4 +41,17 @@ CREATE TABLE IF NOT EXISTS companion_notification_devices (
   UNIQUE (environment, token)
 );
 
+CREATE TABLE IF NOT EXISTS companion_bus_watch (
+  slot boolean PRIMARY KEY DEFAULT true CHECK (slot),
+  id uuid NOT NULL,
+  stop_letter text NOT NULL CHECK (stop_letter IN ('C', 'J')),
+  line text,
+  lead_minutes integer NOT NULL CHECK (lead_minutes BETWEEN 1 AND 15),
+  created_at bigint NOT NULL,
+  expires_at bigint NOT NULL CHECK (expires_at > created_at),
+  state text NOT NULL CHECK (state IN ('active', 'sending', 'notified', 'cancelled', 'failed')),
+  claimed_at bigint,
+  arrival jsonb
+);
+
 COMMIT;

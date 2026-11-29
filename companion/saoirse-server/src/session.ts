@@ -1,6 +1,7 @@
 import { asksForDirections, DIRECTIONS_TOOL, parseDirectionsOrigin, parseDirectionsRequest, type DirectionsQuery } from './directions_tool.js';
 import type { DirectionsRoute } from './directions.js';
 import { parseBusRequest, parseRailRequest } from './transport_request.js';
+import { asksForBusWatch, parseBusWatchRequest, type BusWatchRequest } from './bus_watch_request.js';
 import { headRequest, wakeGreeting, FACE_SPEAKER, HEAD_ANGLES } from './head_request.js';
 import { randomUUID } from 'node:crypto';
 import type { Config } from './config.js';
@@ -29,6 +30,7 @@ export interface SessionDeps {
   persona?: string;
   archiveTurn?: (id: string, at: number, user: string, reply: string) => void | Promise<void>;
   publishDirections?: (route: DirectionsRoute) => void | Promise<void>;
+  startBusWatch?: (request: BusWatchRequest, signal: AbortSignal) => Promise<string>;
   config: Config;
   codec: OpusCodec;
   /** Each call gets the turn's signal: aborted on barge-in (`abort`) and when the socket closes. */
@@ -503,6 +505,38 @@ export class Session {
     let calendarChange: CalendarChange | undefined;
     let assistantDirectionsCard: LiveCard | undefined;
     try {
+      const busWatchSpeech = assistantTask ?? text;
+      if (asksForBusWatch(busWatchSpeech)) {
+        replyRoute = 'bus watch';
+        busReply = false;
+        this.lastTransport = undefined;
+        this.directionsQuestion = undefined;
+        this.calendar?.reset();
+        calendar = undefined;
+        userMessage = { role: 'user', content: text };
+        this.history.push(userMessage);
+        this.trimHistory();
+        const watch = parseBusWatchRequest(busWatchSpeech);
+        if (!watch) {
+          full = 'I can watch Elms Road Stop C or J. Say the stop and Elms Road again, with one to fifteen minutes’ notice.';
+        } else if (!this.deps.startBusWatch) {
+          full = 'Bus watch is unavailable on this connection.';
+        } else {
+          const start = this.deps.startBusWatch;
+          try {
+            full = await callWithDeadline('bus watch', this.deps.config.toolTimeoutMs.other, signal, s => start(watch, s));
+          } catch {
+            if (signal.aborted || this.abortRequested || !this.socket.isOpen) return;
+            this.deps.log('could not confirm the bus watch');
+            full = 'I couldn’t confirm the bus watch. You can check Bus Watches in the companion app.';
+          }
+        }
+        if (signal.aborted || this.abortRequested) return;
+        sendEmotion();
+        await speak(full);
+        completed = !this.abortRequested;
+        return;
+      }
       if (assistantTask !== undefined) {
         replyRoute = 'assistant mode';
         busReply = false;

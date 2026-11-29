@@ -1,7 +1,7 @@
 import Foundation
 
 // Run from companion/ios:
-// swiftc Sources/Protocol/Directions.swift Tests/DirectionsTests.swift -o /tmp/directions-test && /tmp/directions-test
+// swiftc Sources/Protocol/{CompanionNotice,Directions}.swift Tests/DirectionsTests.swift -o /tmp/directions-test && /tmp/directions-test
 @main
 enum DirectionsTests {
     static func main() throws {
@@ -16,9 +16,9 @@ enum DirectionsTests {
         var noPriorRoute = RouteArrivals()
         precondition(noPriorRoute.receive(nil) == nil)
         precondition(noPriorRoute.receive(secondRoute) == secondRoute)
-        precondition(RouteNotice(userInfo: ["kind": "directions", "routeId": secondRoute])?.routeID == secondRoute)
-        precondition(RouteNotice(userInfo: ["kind": "other", "routeId": secondRoute]) == nil)
-        precondition(RouteNotice(userInfo: ["kind": "directions", "routeId": "invalid"]) == nil)
+        precondition(CompanionNotice(userInfo: ["kind": "directions", "routeId": secondRoute])?.destination == .directions(secondRoute))
+        precondition(CompanionNotice(userInfo: ["kind": "other", "routeId": secondRoute]) == nil)
+        precondition(CompanionNotice(userInfo: ["kind": "directions", "routeId": "invalid"]) == nil)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         func sample(_ mode: String, geometry: [[Double]] = []) throws -> CompanionRoute {

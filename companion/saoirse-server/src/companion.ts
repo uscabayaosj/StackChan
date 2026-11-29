@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 const loadBuiltin = createRequire(import.meta.url);
 import { bearerMatches } from './auth.js';
 import type { Config } from './config.js';
+import type { BusWatchRequest } from './bus_watch_request.js';
 
 export type Profile = {
   name: string; backend: 'primary' | 'fallback'; model: string;
@@ -91,6 +92,7 @@ export interface CompanionService {
   voiceConfiguration(): { config: Config; persona: string } | Promise<{ config: Config; persona: string }>;
   archive(session: string, at: number, user: string, reply: string): void | Promise<void>;
   publishDirections?(route: DirectionsRoute): void | Promise<void>;
+  startBusWatch?(request: BusWatchRequest, signal: AbortSignal): Promise<string>;
   handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void>;
 }
 
@@ -253,6 +255,9 @@ export class Companion implements CompanionService {
           break;
         case 'GET /notifications':
           send(res, 200, { environments: [] });
+          break;
+        case 'GET /bus-watch':
+          send(res, 200, { watch: null });
           break;
         case 'POST /command':
           this.command(await json(req), res);

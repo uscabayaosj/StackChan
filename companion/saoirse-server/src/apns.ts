@@ -3,11 +3,13 @@ import { connect, type ClientHttp2Session, type OutgoingHttpHeaders } from 'node
 
 export type PushEnvironment = 'sandbox' | 'production';
 export type PushResult = 'sent' | 'invalid' | 'unavailable';
+type PushRegistration = { token: string; environment: PushEnvironment };
 
 export interface DirectionsPushSender {
   supports(environment: PushEnvironment): boolean;
-  send(registration: { token: string; environment: PushEnvironment },
-    direction: { id: string; expiresAt: number }): Promise<PushResult>;
+  send(registration: PushRegistration, direction: { id: string; expiresAt: number }): Promise<PushResult>;
+  sendBusWatch(registration: PushRegistration,
+    watch: { id: string; expiresAt: number; line: string; expectedAt: number }): Promise<PushResult>;
 }
 
 const HOSTS = {
@@ -90,27 +92,52 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
   if (!sandbox && !production) return;
   const tokens = { sandbox, production };
 
+  async function sendAlert(registration: PushRegistration, alert: {
+    expiresAt: number;
+    collapseId: string;
+    body: string;
+    data: { kind: 'directions'; routeId: string } | { kind: 'bus-watch'; watchId: string };
+  }): Promise<PushResult> {
+    const token = tokens[registration.environment];
+    if (!token || !/^(?:[0-9a-f]{2}){1,256}$/i.test(registration.token) ||
+        !Number.isFinite(alert.expiresAt) || alert.expiresAt <= Date.now()) return 'unavailable';
+    return postAlert(HOSTS[registration.environment], {
+      ':method': 'POST',
+      ':path': '/3/device/' + registration.token,
+      'authorization': 'bearer ' + token(),
+      'apns-topic': topic,
+      'apns-push-type': 'alert',
+      'apns-priority': '10',
+      'apns-expiration': String(Math.floor(alert.expiresAt / 1000)),
+      'apns-collapse-id': alert.collapseId,
+      'content-type': 'application/json',
+    }, JSON.stringify({
+      aps: { alert: { title: 'Saoirse', body: alert.body }, sound: 'default' },
+      ...alert.data,
+    }));
+  }
+
   return {
     supports: environment => Boolean(tokens[environment]),
-    async send(registration, direction) {
-      const token = tokens[registration.environment];
-      if (!token || !/^(?:[0-9a-f]{2}){1,256}$/i.test(registration.token) ||
-          !Number.isFinite(direction.expiresAt) || direction.expiresAt <= Date.now()) return 'unavailable';
-      return postAlert(HOSTS[registration.environment], {
-        ':method': 'POST',
-        ':path': '/3/device/' + registration.token,
-        'authorization': 'bearer ' + token(),
-        'apns-topic': topic,
-        'apns-push-type': 'alert',
-        'apns-priority': '10',
-        'apns-expiration': String(Math.floor(direction.expiresAt / 1000)),
-        'apns-collapse-id': 'directions',
-        'content-type': 'application/json',
-      }, JSON.stringify({
-        aps: { alert: { title: 'Saoirse', body: 'Directions are ready.' }, sound: 'default' },
-        kind: 'directions',
-        routeId: direction.id,
-      }));
+    send(registration, direction) {
+      return sendAlert(registration, {
+        expiresAt: direction.expiresAt,
+        collapseId: 'directions',
+        body: 'Directions are ready.',
+        data: { kind: 'directions', routeId: direction.id },
+      });
+    },
+    async sendBusWatch(registration, watch) {
+      // The ten-byte prefix plus the identifier must fit APNs' 64-byte limit.
+      if (typeof watch.id !== 'string' || !/^[a-z0-9_-]{1,54}$/i.test(watch.id) ||
+          !Number.isFinite(watch.expiresAt) || !Number.isFinite(watch.expectedAt)) return 'unavailable';
+      const line = typeof watch.line === 'string' ? watch.line.trim().toUpperCase() : '';
+      return sendAlert(registration, {
+        expiresAt: Math.min(watch.expiresAt, watch.expectedAt),
+        collapseId: 'bus-watch:' + watch.id,
+        body: /^[A-Z]{0,3}\d{1,4}[A-Z]?$/.test(line) ? `Your ${line} bus is due soon.` : 'Your bus is due soon.',
+        data: { kind: 'bus-watch', watchId: watch.id },
+      });
     },
   };
 }

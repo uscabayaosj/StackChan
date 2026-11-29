@@ -37,9 +37,15 @@ Assistant mode uses the active voice model by default. Configure `ASSISTANT_LLM_
 
 ## Route alerts
 
-In the iPhone companion, open **Settings → Notifications**, enable **Route alerts**, and allow alerts when iOS asks. Tap a new route alert to open the directions Saoirse sent. The alert contains no destination or route details.
+In the iPhone companion, open **Settings → Notifications**, enable **Saoirse alerts**, and allow alerts when iOS asks. Tap a new route alert to open the directions Saoirse sent. The alert contains no destination or route details.
 
 For Lock Screen delivery, enable Push Notifications for the companion’s App ID and sign with a provisioning profile that includes `aps-environment`. Apply the notification table in [companion-schema.sql](saoirse-server/companion-schema.sql) and grant the relay role access to that table. Store `SAOIRSE_APNS_TEAM_ID`, `SAOIRSE_APNS_SANDBOX_KEY_ID`, and `SAOIRSE_APNS_SANDBOX_PRIVATE_KEY` as Vercel secrets for a development-signed build. Set `SAOIRSE_PUSH_ENTITLEMENTS=SaoirsePush.entitlements` and `SAOIRSE_APNS_ENVIRONMENT=development` when signing that build. For distribution, use a production APNs key in `SAOIRSE_APNS_PRODUCTION_KEY_ID` and `SAOIRSE_APNS_PRODUCTION_PRIVATE_KEY` and sign with `SAOIRSE_APNS_ENVIRONMENT=production`. The app can show alerts while open when push delivery is unavailable.
+
+## Bus watch
+
+Say “Watch Stop C at Elms Road and tell me when the next bus is five minutes away.” Saoirse can watch stop C or J at Elms Road, Windmill on the Common. The watch accepts an optional bus route number and a lead time from one to 15 minutes. It expires after 30 minutes or stops after sending an alert for a qualifying TfL prediction.
+
+Open **Bus Watch** on the companion’s **Saoirse** tab to see the stop, expiry and outcome, or cancel an active watch. Enable **Saoirse alerts** in the companion’s notification settings to receive Lock Screen alerts. The relay uses a private [Vercel Queue](https://vercel.com/docs/queues/quickstart) and checks TfL roughly every 30 seconds while a watch runs. Apply the bus watch table in [companion-schema.sql](saoirse-server/companion-schema.sql) and grant the relay role access to it.
 
 ## Prepare Saoirse
 

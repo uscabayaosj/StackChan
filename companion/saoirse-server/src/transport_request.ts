@@ -3,6 +3,12 @@ export const ELMS_ROAD_STOPS = {
   northbound: { id: '490006520N', letter: 'C' },
   southbound: { id: '490006520S', letter: 'J' },
 } as const;
+export type ElmsRoadStopLetter = (typeof ELMS_ROAD_STOPS)[keyof typeof ELMS_ROAD_STOPS]['letter'];
+export const TFL_STOP_POINT_URL = 'https://api.tfl.gov.uk/StopPoint';
+
+export function elmsRoadStopForLetter(letter: string) {
+  return Object.values(ELMS_ROAD_STOPS).find(stop => stop.letter === letter.trim().toUpperCase());
+}
 
 export const LOCAL_RAIL_STATIONS = {
   WAT: 'London Waterloo',

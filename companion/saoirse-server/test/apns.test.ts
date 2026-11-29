@@ -86,3 +86,63 @@ describe('Directions alerts', () => {
     expect(http2.connect).not.toHaveBeenCalled();
   });
 });
+
+describe('Bus Watch alerts', () => {
+  const watchId = '25732c42-7b4b-42d2-8f15-617ff10007bb';
+
+  it.each([
+    { expiresAfter: 4, expectedAfter: 2 },
+    { expiresAfter: 2, expectedAfter: 4 },
+  ])('uses the earlier of watch expiry ($expiresAfter min) and expected arrival ($expectedAfter min)',
+    async ({ expiresAfter, expectedAfter }) => {
+      const { open, end } = mockResponse(200);
+      const sender = createDirectionsPushSender(env)!;
+      const now = Date.now();
+      const watch = {
+        id: watchId,
+        expiresAt: now + expiresAfter * 60_000,
+        expectedAt: now + expectedAfter * 60_000,
+        line: ' sl7 ',
+        stop: 'Private stop',
+        destination: 'Private destination',
+      };
+
+      expect(await sender.sendBusWatch(registration, watch)).toBe('sent');
+      expect(open.mock.calls[0][0]).toMatchObject({
+        'apns-collapse-id': 'bus-watch:' + watchId,
+        'apns-expiration': String(Math.floor(Math.min(watch.expiresAt, watch.expectedAt) / 1000)),
+      });
+      expect(JSON.parse(end.mock.calls[0][0])).toEqual({
+        aps: { alert: { title: 'Saoirse', body: 'Your SL7 bus is due soon.' }, sound: 'default' },
+        kind: 'bus-watch',
+        watchId,
+      });
+    });
+
+  it('uses a generic alert if the line includes stop or destination details', async () => {
+    const { end } = mockResponse(410);
+    const sender = createDirectionsPushSender(env)!;
+    expect(await sender.sendBusWatch(registration, {
+      id: watchId,
+      expiresAt: Date.now() + 300_000,
+      expectedAt: Date.now() + 120_000,
+      line: 'SL7 to Private destination',
+    })).toBe('invalid');
+    expect(JSON.parse(end.mock.calls[0][0]).aps.alert.body).toBe('Your bus is due soon.');
+  });
+
+  it('skips expired watches, passed arrivals and malformed metadata without opening a socket', async () => {
+    const sender = createDirectionsPushSender(env)!;
+    const watch = { id: watchId, expiresAt: Date.now() + 300_000, expectedAt: Date.now() + 120_000, line: 'N87' };
+    const rejected = [
+      { ...watch, expiresAt: 0 },
+      { ...watch, expectedAt: 0 },
+      { ...watch, expectedAt: Infinity },
+      { ...watch, id: 'a'.repeat(55) },
+      { ...watch, id: 'watch\r\ninvalid' },
+    ];
+    await expect(Promise.all(rejected.map(item => sender.sendBusWatch(registration, item))))
+      .resolves.toEqual(rejected.map(() => 'unavailable'));
+    expect(http2.connect).not.toHaveBeenCalled();
+  });
+});

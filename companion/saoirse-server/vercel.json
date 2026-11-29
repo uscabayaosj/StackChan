@@ -13,6 +13,10 @@
     },
     "api/companion.ts": {
       "maxDuration": 20
+    },
+    "api/bus-watch-tick.ts": {
+      "maxDuration": 20,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "saoirse-bus-watch" }]
     }
   },
   "outputDirectory": "public",

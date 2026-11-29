@@ -5,7 +5,9 @@ import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHe
 import { setTimeout as delay } from 'node:timers/promises';
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import { bearerMatches } from './auth.js';
-import { createDirectionsPushSender, type PushEnvironment } from './apns.js';
+import { createDirectionsPushSender, type PushEnvironment, type PushResult } from './apns.js';
+import { BusWatches, validWatchId, type BusWatchTick, type ScheduleBusWatch } from './bus_watch.js';
+import type { BusWatchRequest } from './bus_watch_request.js';
 import type { Config } from './config.js';
 import {
   configuredProfile, controlAcknowledgement, controlReadings, defaultProfile, integer, json, maxJpeg, prefix, read, RequestError,
@@ -49,12 +51,13 @@ function openFrame(value: string, recipient: KeyObject): Buffer {
 export class CloudCompanion implements CompanionService {
   private readonly sql: NeonQueryFunction<false, false>;
   private readonly push = createDirectionsPushSender();
+  private readonly watches: BusWatches;
   readonly robotURL: string;
 
   constructor(
     private readonly cfg: Config, private readonly token: string,
     private readonly deviceId: string, connection: string, private readonly cache?: RelayCache,
-    private readonly defer?: (work: Promise<void>) => void,
+    private readonly defer?: (work: Promise<void>) => void, scheduleWatch?: ScheduleBusWatch,
   ) {
     if (!cfg.deviceToken || !cfg.otaSecret || cfg.deviceToken === token || cfg.otaSecret === token ||
         cfg.otaSecret === cfg.deviceToken || !/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
@@ -67,15 +70,19 @@ export class CloudCompanion implements CompanionService {
     url.protocol = 'https:';
     this.robotURL = new URL(prefix + '/robot', url).href;
     this.sql = neon(connection);
+    const push = this.push;
+    this.watches = new BusWatches(this.sql, scheduleWatch, async watch =>
+      push ? this.notify(registration => push.sendBusWatch(registration, watch)) : false);
   }
 
-  static fromEnvironment(cfg: Config, cache?: RelayCache, defer?: (work: Promise<void>) => void): CloudCompanion | undefined {
+  static fromEnvironment(cfg: Config, cache?: RelayCache, defer?: (work: Promise<void>) => void,
+    scheduleWatch?: ScheduleBusWatch): CloudCompanion | undefined {
     const { COMPANION_DATABASE_URL, COMPANION_TOKEN, COMPANION_DEVICE_ID } = process.env;
     if (!COMPANION_DATABASE_URL) return;
     if (!COMPANION_TOKEN || !COMPANION_DEVICE_ID || !/^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(COMPANION_DEVICE_ID)) {
       throw new Error('Set COMPANION_TOKEN and COMPANION_DEVICE_ID (Wi-Fi MAC address).');
     }
-    return new CloudCompanion(cfg, COMPANION_TOKEN, COMPANION_DEVICE_ID.toLowerCase(), COMPANION_DATABASE_URL, cache, defer);
+    return new CloudCompanion(cfg, COMPANION_TOKEN, COMPANION_DEVICE_ID.toLowerCase(), COMPANION_DATABASE_URL, cache, defer, scheduleWatch);
   }
 
   owns(id: string): boolean { return id.toLowerCase() === this.deviceId; }
@@ -155,18 +162,44 @@ export class CloudCompanion implements CompanionService {
 
   private async notifyDirections(handoff: DirectionsHandoff) {
     const push = this.push;
-    if (!push) return;
+    if (push) await this.notify(registration => push.send(registration, handoff));
+  }
+
+  private async notify(sendPush: (registration: { environment: PushEnvironment; token: string }) => Promise<PushResult>): Promise<boolean> {
     const sql = this.sql;
     const rows = await sql`SELECT installation_id, token, environment, updated_at::text AS revision FROM companion_notification_devices`;
-    await Promise.all(rows.map(async row => {
+    const sent = await Promise.all(rows.map(async row => {
       const environment = row.environment as PushEnvironment;
-      if (!push.supports(environment)) return;
-      const status = await push.send({ environment, token: row.token }, handoff);
+      if (!this.push?.supports(environment)) return false;
+      const status = await sendPush({ environment, token: row.token }).catch(() => 'unavailable');
       if (status === 'invalid') {
-        await sql`DELETE FROM companion_notification_devices WHERE installation_id = ${row.installation_id}
-            AND token = ${row.token} AND environment = ${environment} AND updated_at = ${row.revision}::timestamptz`;
+        try {
+          await sql`DELETE FROM companion_notification_devices WHERE installation_id = ${row.installation_id}
+              AND token = ${row.token} AND environment = ${environment} AND updated_at = ${row.revision}::timestamptz`;
+        } catch {
+          console.warn('[companion] could not remove an inactive notification registration');
+        }
       }
+      return status === 'sent';
     }));
+    return sent.some(Boolean);
+  }
+
+  async startBusWatch(request: BusWatchRequest, signal: AbortSignal): Promise<string> {
+    const devices = await this.sql`SELECT DISTINCT environment FROM companion_notification_devices`;
+    if (!devices.some(row => this.push?.supports(row.environment as PushEnvironment))) {
+      return 'Turn on Saoirse alerts in the companion app, then ask me to start the bus watch again.';
+    }
+    const status = await this.watches.start(request, signal);
+    if (status === 'busy') return 'There’s already a bus watch running. You can cancel it in the companion app.';
+    if (status === 'unavailable') return 'I couldn’t start the bus watch. Please try again in a moment.';
+    const bus = request.line ? `the next ${request.line} bus` : 'the next bus';
+    const lead = `${request.leadMinutes} ${request.leadMinutes === 1 ? 'minute' : 'minutes'}`;
+    return `I’ll watch Elms Road, stop ${request.stopLetter}, for up to 30 minutes. I’ll alert your iPhone when ${bus} is within ${lead}.`;
+  }
+
+  async checkBusWatch(tick: BusWatchTick): Promise<void> {
+    await this.watches.check(tick);
   }
 
   private async latestDirections(): Promise<DirectionsHandoff | null> {
@@ -197,6 +230,17 @@ export class CloudCompanion implements CompanionService {
         }
         case 'GET /directions':
           return send(res, 200, { route: await this.latestDirections() });
+        case 'GET /bus-watch': {
+          const id = target.searchParams.get('id');
+          if (id !== null && !validWatchId(id)) throw new RequestError(400, 'Choose the bus watch to view.');
+          return send(res, 200, { watch: await this.watches.latest(id ?? undefined) });
+        }
+        case 'DELETE /bus-watch': {
+          const id = target.searchParams.get('id');
+          if (!validWatchId(id)) throw new RequestError(400, 'Choose the bus watch to cancel.');
+          if (!await this.watches.cancel(id)) throw new RequestError(409, 'This bus watch is no longer active.');
+          return send(res, 204);
+        }
         case 'GET /notifications':
           return send(res, 200, { environments: Object.entries(pushEnvironments)
             .filter(([, environment]) => this.push?.supports(environment)).map(([environment]) => environment) });
