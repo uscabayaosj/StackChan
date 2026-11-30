@@ -138,6 +138,38 @@ describe('Saved reminder clarification', () => {
     await env.ask('In the morning');
     expect(env.save).not.toHaveBeenCalled();
   });
+
+  it('does not use a draft after a new wake or explicit voice interruption', async () => {
+    const env = await setup();
+    await env.ask(reminder);
+    await env.session.handleText(JSON.stringify({ type: 'listen', state: 'detect' }));
+    await env.ask('In the morning');
+    await env.ask(reminder);
+    await env.session.handleText(JSON.stringify({ type: 'abort' }));
+    await env.ask('In the morning');
+    expect(env.save).not.toHaveBeenCalled();
+  });
+
+  it('does not stage a time choice if the voice provider sent no audio', async () => {
+    const env = await setup();
+    const synthesize = env.deps.synthesize;
+    env.deps.synthesize = async function* () { /* no voice frames */ };
+    await env.ask(reminder);
+    env.deps.synthesize = synthesize;
+    await env.ask('In the morning');
+    expect(env.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original expiry when it needs to repeat the time question', async () => {
+    const env = await setup();
+    await env.ask('Remind me tomorrow at twelve to pick up the parcel');
+    env.advance(50_000);
+    await env.ask('In the morning');
+    expect(env.sent.filter(message => message.text === 'Did you mean midnight or noon?')).toHaveLength(2);
+    env.advance(40_001);
+    await env.ask('Noon');
+    expect(env.save).not.toHaveBeenCalled();
+  });
 });
 
 describe('Private departure planning', () => {

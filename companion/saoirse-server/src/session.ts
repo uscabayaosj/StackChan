@@ -268,6 +268,7 @@ export class Session {
 
   private requestAbort(chimeFollows = false): void {
     this.abortRequested = true;
+    this.reminderTimeChoice = undefined;
     this.turnAbort?.abort();
     if (chimeFollows) this.guardNextListen = true;
   }
@@ -306,6 +307,7 @@ export class Session {
       case 'listen':
         if (msg.mode === 'auto' || msg.mode === 'manual' || msg.mode === 'realtime') this.mode = msg.mode;
         if (msg.state === 'detect') {
+          this.reminderTimeChoice = undefined;
           // Wake word: the robot already streamed the wake-word audio (dropped while idle, discarded here otherwise).
           this.wakeDetectedAt = this.deps.now();
           this.guardNextListen = true;
@@ -417,6 +419,7 @@ export class Session {
   }
 
   private async process(pcm: Buffer, signal: AbortSignal, stats: { ms: number; peak: number }): Promise<void> {
+    const wakeAt = this.wakeDetectedAt;
     const text = await this.deps.transcribe(pcm, signal);
     if (this.abortRequested || !this.socket.isOpen) return;
     const heard = `utterance ${stats.ms} ms, peak rms ${stats.peak.toFixed(3)}`;
@@ -942,9 +945,11 @@ export class Session {
         }
         if (this.socket.isOpen) {
           if (completed && !this.abortRequested && !signal.aborted && assistantDirectionsCard) this.sendCard(assistantDirectionsCard);
-          if (completed && !this.abortRequested && !signal.aborted &&
+          if (completed && audioFrames > 0 && !this.abortRequested && !signal.aborted && this.wakeDetectedAt === wakeAt &&
               personalRequest?.action === 'clarify' && personalRequest.reminderTimeChoice) {
-            this.reminderTimeChoice = { choice: personalRequest.reminderTimeChoice, expiresAt: this.deps.now() + 90_000 };
+            const choice = personalRequest.reminderTimeChoice;
+            this.reminderTimeChoice = pendingReminder?.choice === choice ? pendingReminder :
+              { choice, expiresAt: this.deps.now() + 90_000 };
           }
           this.deps.log(`reply timing: route ${replyRoute}, first audio ${firstAudioAt === undefined ? 'none' : firstAudioAt - replyStartedAt + ' ms'}, voiced ${audioFrames * FRAME_MS} ms, stop ${this.deps.now() - replyStartedAt} ms`);
           this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'stop' });

@@ -131,6 +131,50 @@ describe('spoken personal items', () => {
     });
   });
 
+  it.each([
+    'Yes, in the morning.',
+    'In the morning, please.',
+    '9:35 AM.',
+    'Yes, at nine thirty-five in the morning, please.',
+    '09:35, thank you.',
+  ])('accepts a period or matching full time in %j', reply => {
+    const choice = timeChoice('Remind me tomorrow at nine thirty-five to pack.');
+    expect(resolvePersonalReminderChoice(reply, choice, now)).toMatchObject({
+      action: 'create', dueAt: Date.parse('2026-11-30T09:35:00Z'),
+    });
+  });
+
+  it.each(['10:35 AM.', '9 AM.', 'At nine thirty-six in the morning.', 'Tomorrow at 9:35 AM.', '9:35 AM tomorrow.'])
+    ('asks for the full reminder again when the reply gives a different time or supplies a date in %j', reply => {
+      const choice = timeChoice('Remind me tomorrow at nine thirty-five to pack.');
+      expect(resolvePersonalReminderChoice(reply, choice, now)).toEqual({
+        action: 'clarify', message: 'Say the whole reminder again with the date and time you want.',
+      });
+    });
+
+  it('asks for AM or PM when twelve includes minutes', () => {
+    const speech = 'Remind me tomorrow at twelve thirty to pack.';
+    const choice = timeChoice(speech);
+    expect(parsePersonalRequest(speech, now, zone)).toMatchObject({
+      action: 'clarify', message: 'Did you mean a.m. or p.m.?',
+    });
+    expect(resolvePersonalReminderChoice('At night.', choice, now)).toMatchObject({
+      action: 'clarify', reminderTimeChoice: choice,
+    });
+    expect(resolvePersonalReminderChoice('Twelve thirty at night.', choice, now)).toMatchObject({
+      action: 'clarify', reminderTimeChoice: choice,
+    });
+    expect(resolvePersonalReminderChoice('Noon.', choice, now)).toEqual({
+      action: 'clarify', message: 'Say the whole reminder again with the date and time you want.',
+    });
+    expect(resolvePersonalReminderChoice('12:30 AM.', choice, now)).toMatchObject({
+      action: 'create', dueAt: Date.parse('2026-11-30T00:30:00Z'),
+    });
+    expect(resolvePersonalReminderChoice('PM, please.', choice, now)).toMatchObject({
+      action: 'create', dueAt: Date.parse('2026-11-30T12:30:00Z'),
+    });
+  });
+
   it('never substitutes the other time for an invalid choice or treats unrelated speech as a choice', () => {
     const beforeGap = Date.parse('2026-03-28T12:00:00Z');
     const choice = timeChoice('Remind me tomorrow at one thirty to pack.', beforeGap);
@@ -142,7 +186,10 @@ describe('spoken personal items', () => {
       action: 'clarify', message: 'Okay, I won’t set that reminder.',
     });
     expect(resolvePersonalReminderChoice('What’s the weather in the morning?', choice, beforeGap)).toBeUndefined();
+    expect(resolvePersonalReminderChoice('Tomorrow at one thirty, is the weather okay?', choice, beforeGap)).toBeUndefined();
     expect(resolvePersonalReminderChoice('Morning, and turn off the light.', choice, beforeGap)).toBeUndefined();
+    expect(resolvePersonalReminderChoice('Yes, at one thirty in the afternoon and turn off the light.', choice, beforeGap)).toBeUndefined();
+    expect(resolvePersonalReminderChoice('No morning.', choice, beforeGap)).toBeUndefined();
     expect(resolvePersonalReminderChoice('Yes', choice, beforeGap)).toBeUndefined();
   });
 

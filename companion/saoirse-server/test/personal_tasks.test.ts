@@ -78,13 +78,49 @@ describe('durable personal items', () => {
     expect(readPersonalReminderTick({ id, step: 18 })).toBeUndefined();
   });
 
-  it('marks an unconfirmed queue send as failed and does not acknowledge creation', async () => {
+  it('preserves a queued reminder when the spoken confirmation is interrupted', async () => {
     const { sql, transaction, schedule, tasks } = setup();
     transaction.mockResolvedValueOnce([[], [{ id }]]);
     const controller = new AbortController();
     schedule.mockImplementationOnce(async () => { controller.abort(); });
+    const input = { kind: 'reminder', text: 'Adapter', dueAt: now + minute };
+    const saved = await tasks.create(input, controller.signal);
+    expect(saved).toMatchObject({ status: 'scheduled' });
+    expect(sql.mock.calls).toHaveLength(2);
+    sql.mockResolvedValueOnce([{ ...reminder(input.dueAt), id: saved.id, text: input.text, createdAt: now }]);
+    await expect(tasks.create(input)).resolves.toEqual(saved);
+    expect(sql.mock.calls[2]).toContain(saved.id);
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(schedule).toHaveBeenCalledOnce();
+  });
+
+  it('checks the current state before reusing a recently queued reminder', async () => {
+    const { sql, transaction, schedule, tasks } = setup();
+    const input = { kind: 'reminder', text: 'Adapter', dueAt: now + minute };
+    transaction.mockResolvedValue([[], [{ id }]]);
+    const saved = await tasks.create(input);
+    sql.mockResolvedValueOnce([{ ...reminder(input.dueAt, 'cancelled'), id: saved.id, text: input.text }]);
+    const replacement = await tasks.create(input);
+    expect(replacement.id).not.toBe(saved.id);
+    expect(schedule).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not enqueue a draft aborted while reserving its database row', async () => {
+    const { sql, transaction, schedule, tasks } = setup();
+    const controller = new AbortController();
+    transaction.mockImplementationOnce(async () => { controller.abort(); return [[], [{ id }]]; });
     await expect(tasks.create({ kind: 'reminder', text: 'Adapter', dueAt: now + minute }, controller.signal))
       .rejects.toMatchObject({ name: 'AbortError' });
+    expect(schedule).not.toHaveBeenCalled();
+    expect(sql.mock.calls[2][0]).toEqual(expect.arrayContaining([expect.stringContaining("SET state = 'failed'")]));
+  });
+
+  it('marks a rejected queue send as failed and does not acknowledge creation', async () => {
+    const { sql, transaction, schedule, tasks } = setup();
+    transaction.mockResolvedValueOnce([[], [{ id }]]);
+    schedule.mockRejectedValueOnce(new Error('queue unavailable'));
+    await expect(tasks.create({ kind: 'reminder', text: 'Adapter', dueAt: now + minute }))
+      .rejects.toMatchObject({ status: 503 });
     expect(sql.mock.calls[2][0]).toEqual(expect.arrayContaining([expect.stringContaining("SET state = 'failed'")]));
   });
 

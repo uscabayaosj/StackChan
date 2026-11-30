@@ -11,6 +11,7 @@ const MAX_DELAY_SECONDS = 6 * 86_400;
 const MAX_STEP = Math.ceil(MAX_PERSONAL_REMINDER_DAYS / 6) + 2;
 const NOTIFICATION_WINDOW_MS = 15 * 60_000;
 const DELIVERY_TIMEOUT_MS = 30_000;
+const REMINDER_RETRY_MS = 90_000;
 const MAX_NOTES = 200;
 const MAX_REMINDERS = 100;
 
@@ -59,6 +60,8 @@ function delayFor(dueAt: number, now: number): number {
 }
 
 export class PersonalTasks {
+  private recentReminder?: Pick<PersonalReminder, 'id' | 'dueAt' | 'createdAt'>;
+
   constructor(
     private readonly sql: NeonQueryFunction<false, false>,
     private readonly owner: string,
@@ -116,6 +119,14 @@ export class PersonalTasks {
     }
     const schedule = this.schedule;
     if (!schedule) throw new RequestError(503, 'Reminder scheduling is unavailable on this relay.');
+    const recent = this.recentReminder;
+    if (recent?.dueAt === dueAt && createdAt - recent.createdAt < REMINDER_RETRY_MS) {
+      const existing = await this.reminder(recent.id);
+      signal?.throwIfAborted();
+      if (existing?.state === 'scheduled' && existing.text === text && existing.dueAt === dueAt) {
+        return reminderView(existing, createdAt);
+      }
+    }
     const [, rows] = await sql.transaction([
       this.itemLimitLock(),
       sql`INSERT INTO companion_reminders (owner, id, text, created_at, due_at, state)
@@ -129,13 +140,14 @@ export class PersonalTasks {
       const now = Date.now();
       const delay = Math.max(5, delayFor(dueAt, now));
       await schedule({ id, step: 0 }, delay, now + delay * 1000 + NOTIFICATION_WINDOW_MS);
-      signal?.throwIfAborted();
     } catch {
       await sql`UPDATE companion_reminders SET state = 'failed'
         WHERE owner = ${this.owner} AND id = ${id} AND state = 'scheduled'`;
       signal?.throwIfAborted();
       throw new RequestError(503, 'I couldn’t schedule that reminder. Check your reminders before trying again.');
     }
+    // A barge-in can stop the confirmation audio after the queue accepted the reminder.
+    this.recentReminder = { id, dueAt, createdAt };
     return { id, text, dueAt, createdAt, status: 'scheduled' };
   }
 
