@@ -9,12 +9,12 @@ export type HomeState = Omit<HomeDevice, 'dimmable'> & {
 type Action = 'on' | 'off' | 'brightness';
 export type HomeRequest = { action: Action | 'status'; name: string; brightnessPercent?: number } | { action: 'list' };
 
-const outletNumbers: Record<string, string> = { one: '1', two: '2', three: '3', four: '4' };
+const deviceNumbers: Record<string, string> = { one: '1', two: '2', three: '3', four: '4' };
 
 function alias(value: string): string {
   return value.trim().toLowerCase().replace(/^(?:the|my)\s+/, '').replace(/\s+/g, ' ')
-    .replace(/\boutlet (?:number )?(one|two|three|four|[1-4])$/, (_, number: string) =>
-      `outlet ${outletNumbers[number] ?? number}`);
+    .replace(/\b(outlet|bulb) (?:number )?(one|two|three|four|[1-4])$/, (_, device: string, number: string) =>
+      `${device} ${deviceNumbers[number] ?? number}`);
 }
 
 export function parseHomeRequest(text: string): HomeRequest | undefined {
@@ -160,9 +160,10 @@ export class HomeControls {
     if (exchange) return HomeControls.fromExchange(env, exchange);
   }
 
-  static fromWorkerEnvironment(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch = fetch): HomeControls | undefined {
+  static fromWorkerEnvironment(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch = fetch,
+    route?: (homeAssistant: HomeExchange) => HomeExchange): HomeControls | undefined {
     const exchange = haExchange(env, fetchImpl, true);
-    if (exchange) return HomeControls.fromExchange(env, exchange);
+    if (exchange) return HomeControls.fromExchange(env, route ? route(exchange) : exchange);
   }
 
   private find(id: unknown): HomeDevice {

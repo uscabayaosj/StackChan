@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { HomeControls, type HomeState } from './home_control.js';
+import { routeTapoBulbs } from './tapo_bulbs.js';
 
 type Job = { id: string; expiresAt: number; command: Record<string, unknown> };
 type Result = { id: string; ok: false } | { id: string; ok: true; states: HomeState[] };
@@ -36,7 +37,8 @@ export async function runHomeBridgeWorker(env: NodeJS.ProcessEnv, signal: AbortS
   if (!token || !/^[A-Za-z0-9_-]{32,128}$/.test(token) || token === env.SAOIRSE_HOME_ASSISTANT_TOKEN?.trim()) {
     throw new Error('Configure a separate SAOIRSE_HOME_BRIDGE_TOKEN with 32 to 128 base64url characters.');
   }
-  const home = HomeControls.fromWorkerEnvironment(env, fetchImpl);
+  const tapo = env.SAOIRSE_TAPO_DIRECTORY;
+  const home = HomeControls.fromWorkerEnvironment(env, fetchImpl, tapo ? routeTapoBulbs(tapo) : undefined);
   if (!home) throw new Error('Configure a local Home Assistant origin, token and approved devices.');
   const headers = { authorization: `Bearer ${token}` };
   const base = `${origin}/api/companion/home-bridge`;

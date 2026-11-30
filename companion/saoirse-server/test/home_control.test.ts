@@ -17,6 +17,9 @@ describe('smart home controls', () => {
   it('recognizes a single selected outlet and leaves robot lighting alone', () => {
     expect(parseHomeRequest('Hi, Stack Chan. Turn my desk outlet on.')).toEqual({ name: 'desk outlet', action: 'on' });
     expect(parseHomeRequest('Turn off the reading outlet.')).toEqual({ name: 'reading outlet', action: 'off' });
+    expect(parseHomeRequest('Dim Tapo bulb number two to 40 percent.')).toEqual({
+      name: 'tapo bulb 2', action: 'brightness', brightnessPercent: 40,
+    });
     expect(parseHomeRequest('Turn off your lights.')).toBeUndefined();
     expect(parseHomeRequest('Turn off the desk bulb and outlet.')).toBeUndefined();
   });

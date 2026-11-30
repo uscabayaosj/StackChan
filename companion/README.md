@@ -69,6 +69,8 @@ For a controller on the home network, apply the bridge table in [companion-schem
 
 An existing Home Assistant controller with an authenticated HTTPS endpoint can also connect directly. Use the existing `SAOIRSE_HOME_ASSISTANT_URL`, `SAOIRSE_HOME_ASSISTANT_TOKEN` and approved device list in the relay environment.
 
+The local worker can also control up to three Tapo L510-series bulbs that use TPAP. Set `SAOIRSE_TAPO_DIRECTORY` to a private directory on the worker Mac with `tapo_lights.py` and a Python 3.12 virtual environment containing `tapo==0.13.0`. Put the TP-Link sign-in in an owner-only `login.json` and the approved bulb IP addresses and MAC addresses in an owner-only `targets.json`. Use the corresponding `light.saoirse_tapo_…` IDs with `dimmable: true` in both approved-device lists. The helper confirms each bulb’s physical identity before sending a command and reads its state afterward.
+
 Open **Saoirse → Smart Home** or say “Turn off the desk outlet.” For a dimmable bulb, try “Dim the desk lamp to 30 percent.” Saoirse checks the device state after sending a command.
 
 ## Prepare Saoirse
