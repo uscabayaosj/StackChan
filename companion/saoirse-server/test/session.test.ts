@@ -4,6 +4,7 @@ import { loadConfig } from '../src/config.js';
 import { FRAME_BYTES } from '../src/opus.js';
 import { SYSTEM_PROMPT } from '../src/persona.js';
 import { createServerTools } from '../src/server_tools.js';
+import { transportTool } from '../src/live_cards.js';
 
 function makeEnv() {
   const sent: any[] = [];
@@ -180,6 +181,35 @@ describe('Bus watch voice commands', () => {
     expect(run).toHaveBeenCalledWith({ mode: 'bus', stop: 'Elms Road / Windmill on the Common', letter: 'C' },
       expect.any(AbortSignal), expect.any(Function));
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it('uses the Stop C TfL endpoint for a named northbound arrival and short spoken corrections', async () => {
+    const env = makeEnv();
+    const chat = vi.spyOn(env.deps, 'chat');
+    const start = env.deps.startBusWatch = vi.fn();
+    const arrivals = vi.fn<typeof fetch>().mockImplementation(async () => Response.json([]));
+    env.deps.serverTools = [transportTool(arrivals)];
+    const session = new Session(env.socket, env.deps, 'elms-road-voice');
+    await session.handleText(hello);
+    for (const text of [
+      'Check the nearest northbound bus arrival at Elms Road.',
+      'I said Stop two, Elmsfield, Windmill and the Common.',
+      'I said Elmshrode, women will on the common stop see.',
+    ]) {
+      env.deps.transcribe = async () => text;
+      env.advance(1_000);
+      await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+      utter(session, env);
+      await session.drain();
+    }
+    expect(arrivals.mock.calls.map(([url]) => String(url))).toEqual(
+      Array(3).fill('https://api.tfl.gov.uk/StopPoint/490006520N/Arrivals'),
+    );
+    expect(env.sent.filter(message => message.state === 'sentence_start').map(message => message.text)).toEqual(
+      Array(3).fill('TfL shows no matching live arrivals at Elms Road Stop C.'),
+    );
+    expect(start).not.toHaveBeenCalled();
+    expect(chat).not.toHaveBeenCalled();
   });
 });
 

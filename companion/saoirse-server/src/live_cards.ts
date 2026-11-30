@@ -1,6 +1,6 @@
 import type { ServerTool } from './server_tools.js';
 import { spokenTime } from './clock.js';
-import { ELMS_ROAD, elmsRoadStopForLetter, LOCAL_RAIL_STATIONS, TFL_STOP_POINT_URL } from './transport_request.js';
+import { ELMS_ROAD, elmsRoadStopForLetter, LOCAL_RAIL_STATIONS, resolveElmsRoadStop, TFL_STOP_POINT_URL } from './transport_request.js';
 
 export interface LiveCard {
   title: string;
@@ -96,13 +96,21 @@ export function transportTool(fetchImpl: typeof fetch, darwinAuthorization?: str
           direction ||= toward[1].toLowerCase();
           stop = stop.slice(0, toward.index).trim();
         }
-        const suffix = /[, ]+stop\s+([a-z]{1,2})[.!?]?$/i.exec(stop);
-        if (suffix) {
-          letter ||= suffix[1].toLowerCase();
-          stop = stop.slice(0, suffix.index).trim();
-        }
         direction = direction.replace(/^towards?\s+/, '').replace(/[.!?]+$/, '').trim();
         letter = letter.replace(/^stop\s+/, '').replace(/[.!?]+$/, '').trim();
+        const local = resolveElmsRoadStop(stop, { letter, direction });
+        if (local === 'ambiguous') return 'Error: confirm Elms Road Stop C northbound or Stop J southbound.';
+        if (local) {
+          stop = ELMS_ROAD;
+          letter = local.letter.toLowerCase();
+          direction = local.direction?.toLowerCase() ?? '';
+        } else {
+          const suffix = /[, ]+stop\s+([a-z]{1,2})[.!?]?$/i.exec(stop);
+          if (suffix) {
+            letter ||= suffix[1].toLowerCase();
+            stop = stop.slice(0, suffix.index).trim();
+          }
+        }
         if (!stop) return 'Error: specify the bus stop name or code.';
       }
       if (mode === 'rail') {

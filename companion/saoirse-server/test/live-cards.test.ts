@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { transportTool, type LiveCard } from '../src/live_cards.js';
 import { parseBusRequest } from '../src/transport_request.js';
 
@@ -128,20 +128,37 @@ describe('live transport cards', () => {
     expect(summaries[1]).toContain('no upcoming trains from London Waterloo calling at Clapham Junction');
   });
 
-  it('matches an alternate bus stop name and chooses the stop letter from the TfL group children', async () => {
+  it.each([
+    { stop: "Elm's Road stop C" },
+    { stop: 'Stop C, Elms Road-Windmill on the Common towards Stockwell', route: '50' },
+    { stop: 'Elms Road', direction: 'northbound' },
+    { stop: 'Elmshrode, women will on the common stop see' },
+  ])('maps $stop straight to the verified Stop C board', async args => {
     const fetchImpl = (async (url: string) => {
-      if (url.includes('/Search/')) return response({ matches: [
-        { id: '490G00006520', name: 'Elms Road / Windmill on the Common' }, { id: '490G00006866', name: 'Five Elms Road' },
-      ] });
-      if (url.endsWith('/490G00006520')) return response({ children: [
-        { id: '490006520N', stopLetter: 'C' }, { id: '490006520S', stopLetter: 'J' },
-      ] });
-      expect(url).toContain('/490006520N/Arrivals');
+      expect(url).toBe('https://api.tfl.gov.uk/StopPoint/490006520N/Arrivals');
       return response([{ modeName: 'bus', lineName: '50', destinationName: 'Stockwell', platformName: 'C',
         expectedArrival: new Date(Date.now() + 60_000).toISOString() }]);
     }) as typeof fetch;
     const cards: LiveCard[] = [];
-    await transportTool(fetchImpl).run({ mode: 'bus', stop: "Elm's Road stop C" }, signal, card => cards.push(card));
+    await transportTool(fetchImpl).run({ mode: 'bus', ...args }, signal, card => cards.push(card));
     expect(cards[0]).toMatchObject({ kind: 'bus', subtitle: 'Stop C', items: [{ title: 'Stockwell', badge: '1 min' }] });
+  });
+
+  it('requires clarification when the named Elms Road platform and direction conflict', async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const result = await transportTool(fetchImpl).run({ mode: 'bus', stop: 'Stop C, Elms Road', direction: 'southbound' }, signal);
+    expect(result).toContain('confirm Elms Road Stop C northbound or Stop J southbound');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('searches for Five Elms Road as its own stop', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response({ matches: [{ id: '490006866E', name: 'Five Elms Road', stopLetter: 'C' }] }))
+      .mockResolvedValueOnce(response([]));
+    await transportTool(fetchImpl).run({ mode: 'bus', stop: 'Five Elms Road Stop C' }, signal);
+    expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://api.tfl.gov.uk/StopPoint/Search/Five%20Elms%20Road?modes=bus',
+      'https://api.tfl.gov.uk/StopPoint/490006866E/Arrivals',
+    ]);
   });
 });

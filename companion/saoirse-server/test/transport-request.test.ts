@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { parseBusRequest, parseRailRequest } from '../src/transport_request.js';
+import { ELMS_ROAD, parseBusRequest, parseRailRequest, resolveElmsRoadStop } from '../src/transport_request.js';
 
 it('preserves the stop, letter and direction from the transcript', () => {
   const request = parseBusRequest('Show me live bus arrivals at Clapham Common, stop D towards Stockwell.');
@@ -29,6 +29,66 @@ it('applies the stop default only to unnamed live bus requests', () => {
   const local = parseBusRequest('Next northbound bus');
   expect(parseBusRequest('What about the 155?', local)).toEqual({ ...local, route: '155' });
   expect(parseBusRequest('Stop J', local)).toEqual({ ...local, letter: 'J' });
+});
+
+it.each([
+  'Please check the nearest northbound bus arrival at Elms Road',
+  'Check the bus arrivals from Stop C, Elms Road-Windmill on the Common.',
+  'I said, "Elmshrode, women will on the common stop see."',
+  "Okay. Elms Road when you're on the common. Stop C",
+  'Hi, Stack Chan. Can you check bus arrivals from Windmill on the Common, Stop Sea?',
+  'When’s the next bus coming from Elms Road?',
+])('routes %j directly to the familiar Stop C', speech => {
+  expect(parseBusRequest(speech)).toEqual({ mode: 'bus', stop: ELMS_ROAD, letter: 'C' });
+});
+
+it('keeps route and destination filters and honors a request for the other platform', () => {
+  expect(parseBusRequest('Please check the nearest southbound bus arrival at Elms Road')).toEqual({
+    mode: 'bus', stop: ELMS_ROAD, letter: 'J',
+  });
+  expect(parseBusRequest('Could you check the next N155 bus from Elms Road stop Jay towards Clapham?')).toEqual({
+    mode: 'bus', stop: ELMS_ROAD, letter: 'J', route: 'N155', direction: 'Clapham',
+  });
+  expect(parseBusRequest('Live bus arrivals from Stop C, Elm’s Road for route 50 towards Stockwell.')).toEqual({
+    mode: 'bus', stop: ELMS_ROAD, letter: 'C', route: '50', direction: 'Stockwell',
+  });
+});
+
+it('uses the known local platform for a correction without a letter', () => {
+  const north = { mode: 'bus', stop: ELMS_ROAD, letter: 'C' };
+  const south = { ...north, letter: 'J', route: '155' };
+  expect(parseBusRequest('I said Elms Grove and yes it is Windmill and the Common')).toBeUndefined();
+  expect(parseBusRequest('I said Elms Grove and yes it is Windmill and the Common', north)).toEqual(north);
+  expect(parseBusRequest('I said Elms Grove and yes it is Windmill and the Common', south)).toEqual(south);
+  expect(parseBusRequest('How about Stop See?', south)).toEqual({ ...south, letter: 'C' });
+  const garbledNorthboundCorrection = 'I said. "Stop two," Elmsfield, Windmill and the Common';
+  expect(parseBusRequest(garbledNorthboundCorrection, north)).toEqual(north);
+  expect(parseBusRequest(garbledNorthboundCorrection, south)).toBeUndefined();
+  expect(parseBusRequest(garbledNorthboundCorrection)).toBeUndefined();
+});
+
+it('does not remap another stop, future timetable, or unqualified numerical stop to the favorite', () => {
+  expect(parseBusRequest('Check bus arrivals at Five Elms Road, Stop C')).toEqual({
+    mode: 'bus', stop: 'Five Elms Road, Stop C',
+  });
+  expect(parseBusRequest('Check bus arrivals at Windmill Drive, Stop C')).toEqual({
+    mode: 'bus', stop: 'Windmill Drive, Stop C',
+  });
+  expect(parseBusRequest('Check bus arrivals from Elmsfield.')).toEqual({ mode: 'bus', stop: 'Elmsfield' });
+  expect(parseBusRequest('Check bus arrivals at Elms Road, Stop C tomorrow')).toBeUndefined();
+  expect(parseBusRequest('Stop two', { mode: 'bus', stop: ELMS_ROAD, letter: 'C' })).toBeUndefined();
+});
+
+it('only selects a fixed local platform when a letter, direction, or fallback is available', () => {
+  expect(resolveElmsRoadStop(ELMS_ROAD)).toBeUndefined();
+  expect(resolveElmsRoadStop(ELMS_ROAD, { fallbackLetter: 'c' })).toEqual({ letter: 'C' });
+  expect(resolveElmsRoadStop('Stop C, Elms Road', { direction: 'south-bound' })).toBe('ambiguous');
+  expect(resolveElmsRoadStop('Elms Road Stop J', { letter: 'C' })).toBe('ambiguous');
+  expect(resolveElmsRoadStop('Elms Road Stop D', { fallbackLetter: 'C' })).toBe('ambiguous');
+  expect(resolveElmsRoadStop('Elms Road Stop 2', { fallbackLetter: 'C' })).toBe('ambiguous');
+  expect(resolveElmsRoadStop(ELMS_ROAD, { direction: 'south bound' })).toEqual({ letter: 'J' });
+  expect(resolveElmsRoadStop('Elm’s Road – Windmill on the Common', { letter: 'see', direction: 'Stockwell' }))
+    .toEqual({ letter: 'C', direction: 'Stockwell' });
 });
 
 it.each([
