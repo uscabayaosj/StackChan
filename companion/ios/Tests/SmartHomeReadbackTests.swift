@@ -69,10 +69,9 @@ enum SmartHomeReadbackTests {
             throw URLError(.networkConnectionLost)
         } read: {
             reads += 1
-            if reads == 1 { throw CompanionError.httpResponse(409, "Bridge busy.") }
-            return SmartHome(configured: true, devices: [on, other])
+            throw CompanionError.httpResponse(409, "Bridge busy.")
         }
-        precondition(posts == 1 && reads == 2 && disconnected.confirmed)
+        precondition(posts == 1 && reads == 1 && !disconnected.confirmed && disconnected.snapshot == nil)
 
         let lamp = SmartHomeDevice(id: "light.desk", name: "Desk lamp", type: .light,
                                    state: .on, brightnessPercent: 31)

@@ -12,7 +12,7 @@
       "maxDuration": 30
     },
     "api/companion.ts": {
-      "maxDuration": 20
+      "maxDuration": 50
     },
     "api/bus-watch-tick.ts": {
       "maxDuration": 20,

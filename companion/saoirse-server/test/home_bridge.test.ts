@@ -107,14 +107,60 @@ describe('outbound Home Assistant bridge', () => {
 
   it('returns a busy result without overwriting an active job',async () => {
     const { sql,call } = database();
-    call.mockResolvedValueOnce([]);
-    await expect(HomeBridge.fromEnvironment(sql,env)!.controls.apply(set,signal)).rejects.toMatchObject({status:409});
+    let now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    call.mockImplementationOnce(async () => { now += 20_000; return []; });
+    try {
+      await expect(HomeBridge.fromEnvironment(sql,env)!.controls.apply(set,signal)).rejects.toMatchObject({status:409});
+    } finally { clock.mockRestore(); }
+    expect(call).toHaveBeenCalledTimes(1);
     expect(call.mock.calls[0][0].join('')).toContain("state = 'consumed' OR companion_home_bridge.expires_at");
+  });
+
+  it('serializes three overlapping requests across different relay instances', async () => {
+    const { sql, call } = database();
+    const admitted: { id: string; power: string; device: string }[] = [];
+    let active: typeof admitted[number] | undefined;
+    call.mockImplementation(async (chunks, ...params) => {
+      const statement = chunks.join('');
+      const jobId = String(params[0]);
+      if (statement.startsWith('INSERT')) {
+        if (active) return [];
+        const command = JSON.parse(String(params[1]));
+        active = { id: jobId, power: command.action, device: command.id };
+        admitted.push(active);
+        return [{ id: jobId, expiresAt: Date.now() + 13_000 }];
+      }
+      if (statement.includes('RETURNING result') && active?.id === jobId) {
+        const result = { ok: true, states: [{ id: active.device, state: active.power }] };
+        active = undefined;
+        return [{ result }];
+      }
+      throw new Error('Unexpected bridge query');
+    });
+    const devices = ['light.bulb', 'switch.desk', 'light.bulb'];
+    const powers = ['on', 'off', 'off'];
+    const results = await Promise.all(devices.map((id, index) => HomeBridge.fromEnvironment(sql, env)!.controls
+      .apply({ action: powers[index], id }, signal)));
+    expect(results.map(device => ({ id: device.id, state: device.state }))).toEqual(devices.map((id, index) => ({ id, state: powers[index] })));
+    expect(admitted).toHaveLength(3);
+    expect(new Set(admitted.map(job => job.id)).size).toBe(3);
+    expect(call.mock.calls.filter(([chunks]) => chunks[0].startsWith('INSERT')).length).toBeGreaterThan(3);
+  });
+
+  it('stops waiting for a busy slot when the requester cancels', async () => {
+    const { sql, call } = database();
+    const controller = new AbortController();
+    call.mockImplementationOnce(async () => { controller.abort(); return []; });
+    await expect(HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, controller.signal)).rejects.toMatchObject({ status: 504 });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls[0][0][0]).toMatch(/^INSERT/);
   });
 
   it('returns the confirmed state from a completed request',async () => {
     const { sql,call } = database();
-    call.mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{ result:{ok:true,states:[{id:'light.bulb',state:'on',brightnessPercent:49}]} }]);
+    call.mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }])
+      .mockResolvedValueOnce([{ result:{ok:true,states:[{id:'light.bulb',state:'on',brightnessPercent:49}]} }]);
     const actual = await HomeBridge.fromEnvironment(sql,env)!.controls.apply(set,signal);
     expect(actual).toMatchObject({id:'light.bulb',state:'on',brightnessPercent:49});
     expect(JSON.parse(String(call.mock.calls[0][2]))).toEqual(set);
@@ -122,8 +168,8 @@ describe('outbound Home Assistant bridge', () => {
 
   it('checks the same device after a failed confirmation without enqueueing another write', async () => {
     const { sql, call } = database();
-    call.mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{ result: { ok: false } }])
-      .mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{
+    call.mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }]).mockResolvedValueOnce([{ result: { ok: false } }])
+      .mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }]).mockResolvedValueOnce([{
         result: { ok: true, states: [{ id: 'light.bulb', state: 'on', brightnessPercent: 49 }] },
       }]);
     const result = await HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, signal);
@@ -133,10 +179,34 @@ describe('outbound Home Assistant bridge', () => {
     ]);
   });
 
+  it('reads back the same device after an accepted write misses its acknowledgement deadline', async () => {
+    const { sql, call } = database();
+    call.mockResolvedValueOnce([{ id, expiresAt: Date.now() - 1 }]).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }]).mockResolvedValueOnce([{
+        result: { ok: true, states: [{ id: 'light.bulb', state: 'on', brightnessPercent: 49 }] },
+      }]);
+    const result = await HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, signal);
+    expect(result).toMatchObject({ id: 'light.bulb', state: 'on', brightnessPercent: 49 });
+    expect(call.mock.calls.filter(([chunks]) => chunks[0].startsWith('INSERT')).map((args) => JSON.parse(String(args[2]))))
+      .toEqual([set, { action: 'read', id: 'light.bulb' }]);
+    expect(call.mock.calls[1][0].join('')).toMatch(/AND state = 'queued'/);
+  });
+
+  it('does not replay a possibly admitted write if its database response is lost', async () => {
+    const { sql, call } = database();
+    call.mockRejectedValueOnce(new Error('lookup response lost')).mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }]).mockResolvedValueOnce([{
+        result: { ok: true, states: [{ id: 'light.bulb', state: 'on', brightnessPercent: 49 }] },
+      }]);
+    await expect(HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, signal)).resolves.toMatchObject({ state: 'on', brightnessPercent: 49 });
+    expect(call.mock.calls.filter(([chunks]) => chunks[0].startsWith('INSERT')).map((args) => JSON.parse(String(args[2]))))
+      .toEqual([set, { action: 'read', id: 'light.bulb' }]);
+  });
+
   it('keeps reporting an unconfirmed change when the follow-up state remains wrong', async () => {
     const { sql, call } = database();
-    call.mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{ result: { ok: false } }])
-      .mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{
+    call.mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }]).mockResolvedValueOnce([{ result: { ok: false } }])
+      .mockResolvedValueOnce([{ id, expiresAt: Date.now() + 13_000 }]).mockResolvedValueOnce([{
         result: { ok: true, states: [{ id: 'light.bulb', state: 'on', brightnessPercent: 100 }] },
       }]);
     await expect(HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, signal)).rejects.toMatchObject({ status: 502 });
@@ -146,7 +216,7 @@ describe('outbound Home Assistant bridge', () => {
   it('cancels a queued action safely when the requesting client aborts',async () => {
     const { sql,call } = database();
     const controller = new AbortController();
-    call.mockImplementationOnce(async () => { controller.abort(); return [{id}]; }).mockResolvedValue([]);
+    call.mockImplementationOnce(async () => { controller.abort(); return [{ id, expiresAt: Date.now() + 13_000 }]; }).mockResolvedValue([]);
     await expect(HomeBridge.fromEnvironment(sql,env)!.controls.apply(set,controller.signal)).rejects.toMatchObject({status:504});
     expect(call.mock.calls.at(-1)![0].join('')).toMatch(/AND state = 'queued'/);
   });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { HomeControls, isLightGroupPowerRequest, parseHomeRequest, type HomeCommand } from '../src/home_control.js';
+import { HomeControls, isGroupPowerRequest, parseHomeRequest, type HomeCommand } from '../src/home_control.js';
 
 const devices = [
   { id: 'light.desk_bulb', name: 'Desk bulb', dimmable: true },
@@ -74,14 +74,79 @@ describe('smart home controls', () => {
     expect(exchange).toHaveBeenLastCalledWith({ action: 'off', id: labelled.id }, signal);
   });
 
-  it('never falls back to outlets, other brands, different numbers or compound commands', async () => {
+  it('never falls back to outlets, other brands, different numbers or a second action', async () => {
     const exchange = vi.fn();
     const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo2, outlet1]) }, exchange)!;
     for (const phrase of ['Turn on light one.', 'Turn on Hue bulb two.', 'Turn on Tap o bulb one.']) {
       await expect(home.speak(parseHomeRequest(phrase)!, signal)).resolves.toMatch(/couldn’t match/);
     }
-    expect(parseHomeRequest('Turn on tap o bulb two and the desk outlet.')).toBeUndefined();
+    expect(parseHomeRequest('Turn on tap o bulb two and turn off the desk outlet.')).toBeUndefined();
     expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Turn on bulbs one and two.', { action: 'on', names: ['bulb 1', 'bulb 2'] }],
+    ['Turn both Tapo bulbs number one and two off.', { action: 'off', names: ['tapo bulb 1', 'tapo bulb 2'] }],
+    ['Turn on Tap oh bulbs won, two, and three.', { action: 'on', names: ['tap oh bulb won', 'tap oh bulb 2', 'tap oh bulb 3'] }],
+    ['Switch on Tapo bulb one and Tapo bulb two.', { action: 'on', names: ['tapo bulb 1', 'tapo bulb 2'] }],
+    ['Turn on TP-Link Tapo, bulb No. 1 and Tapo bulb two.', { action: 'on', names: ['tp-link tapo, bulb 1', 'tapo bulb 2'] }],
+    ['Switch Tapo bulb one and bedroom outlet number one off.', { action: 'off', names: ['tapo bulb 1', 'bedroom outlet 1'] }],
+  ])('parses the named power request %j', (phrase, expected) => {
+    const request = parseHomeRequest(phrase)!;
+    expect(request).toEqual(expected);
+    expect(isGroupPowerRequest(request)).toBe(true);
+  });
+
+  it.each([
+    'Turn on Tapo bulb 1 and then Tapo bulb 2.',
+    'Turn on Tapo bulb 1 or Tapo bulb 2.',
+    'Turn on Tapo bulb one and not Tapo bulb two.',
+    'Turn on bedroom outlets one and two.',
+    'Turn on the lights and bedroom outlet one.',
+    'Turn on both bulbs one, two, and three.',
+    'Dim Tapo bulbs one and two to 50 percent.',
+  ])('does not infer a named power action from %j', phrase => {
+    expect(parseHomeRequest(phrase)).toBeUndefined();
+  });
+
+  it('confirms both selected bulbs and an explicitly named outlet once in request order', async () => {
+    const exchange = vi.fn(async (command: HomeCommand) => {
+      if (command.action === 'list') throw new Error('Unexpected list');
+      return [{ id: command.id, state: 'on' }];
+    });
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, outlet1]) }, exchange)!;
+    const request = parseHomeRequest('Turn on bulbs one, two, Tap oh bulb one, and Bedroom outlet 1.')!;
+    await expect(home.speak(request, signal)).resolves.toBe('Tapo bulb 1, Tapo bulb 2 and Bedroom outlet 1 are on.');
+    expect(exchange.mock.calls.map(([command]) => command)).toEqual([tapo1, tapo2, outlet1].map(({ id }) => ({ id, action: 'on' })));
+  });
+
+  it('checks every target for approval before dispatch, including numbered switches named as bulbs', async () => {
+    const exchange = vi.fn();
+    const renamedSwitch = { id: 'switch.renamed', name: 'Bulb 3' };
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, outlet1, renamedSwitch]) }, exchange)!;
+    await expect(home.speak(parseHomeRequest('Turn on bulbs one and three.')!, signal)).resolves.toMatch(/couldn’t match one/);
+    await expect(home.speak(parseHomeRequest('Turn on Tapo bulb one and Bedroom outlet two.')!, signal)).resolves.toMatch(/couldn’t match one/);
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('asks for a full name and sends no writes when a later numbered target is ambiguous', async () => {
+    const exchange = vi.fn();
+    const desk = { id: 'light.desk', name: 'Desk lamp 2' };
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, desk]) }, exchange)!;
+    await expect(home.speak(parseHomeRequest('Turn off bulbs one and two.')!, signal)).resolves.toMatch(/more than one approved light numbered 2/);
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('reports confirmed and unconfirmed named devices individually, without resending writes', async () => {
+    const exchange = vi.fn()
+      .mockResolvedValueOnce([{ id: tapo1.id, state: 'off' }])
+      .mockResolvedValueOnce([{ id: tapo2.id, state: 'on' }]);
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2]) }, exchange)!;
+    const report = vi.fn();
+    await expect(home.speak(parseHomeRequest('Turn off bulbs one and two.')!, signal, report))
+      .resolves.toBe('Tapo bulb 1 is off. I couldn’t confirm Tapo bulb 2.');
+    expect(report.mock.calls).toEqual([['named group off confirmed 1 of 2']]);
+    expect(exchange.mock.calls.map(([command]) => command)).toEqual([tapo1, tapo2].map(({ id }) => ({ id, action: 'off' })));
   });
 
   it('recognizes a single selected outlet and leaves robot lighting alone', () => {
@@ -186,8 +251,10 @@ describe('smart home controls', () => {
     });
     const home = HomeControls.fromExchange(groupEnv, exchange)!;
     const request = parseHomeRequest(spoken)!;
-    expect(isLightGroupPowerRequest(request)).toBe(true);
-    await expect(home.speak(request, signal)).resolves.toBe(`All 2 approved lights are ${power}.`);
+    const report = vi.fn();
+    expect(isGroupPowerRequest(request)).toBe(true);
+    await expect(home.speak(request, signal, report)).resolves.toBe(`All 2 approved lights are ${power}.`);
+    expect(report.mock.calls).toEqual([[`light group ${power} confirmed 2 of 2`]]);
     expect(exchange.mock.calls.map(([command]) => command)).toEqual([
       { action: power, id: 'light.desk_bulb' }, { action: power, id: 'light.reading_lamp' },
     ]);

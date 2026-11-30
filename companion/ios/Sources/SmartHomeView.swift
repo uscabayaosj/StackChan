@@ -99,10 +99,10 @@ struct SmartHomeView: View {
             var confirmed = false
             try await resource.perform(using: client, replacing: { client, snapshot in
                 let result = try await command.perform(in: snapshot) {
-                    let reply = try await client.send(resource.path, method: "POST", body: command, timeout: 20)
+                    let reply = try await client.send(resource.path, method: "POST", body: command)
                     return try? CompanionClient.decode(reply)
                 } read: {
-                    try await client.get(resource.path, timeout: 9)
+                    try await client.get(resource.path)
                 }
                 confirmed = result.confirmed
                 return result.snapshot

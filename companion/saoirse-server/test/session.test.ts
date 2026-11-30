@@ -68,6 +68,28 @@ it('routes paired companion utility turns directly and keeps saved note content 
 });
 
 describe('Private smart-home voice control', () => {
+  it('acknowledges and routes a named device group privately', async () => {
+    const env = makeEnv();
+    env.deps.transcribe = async () => 'Turn on bulbs one and two.';
+    const chat = vi.spyOn(env.deps, 'chat');
+    const archive = env.deps.archiveTurn = vi.fn();
+    const control = env.deps.homeControl = vi.fn<NonNullable<SessionDeps['homeControl']>>(async () =>
+      'Tapo bulb 1 is on. Tapo bulb 2 is on.');
+    const session = new Session(env.socket, env.deps, 'smart-home-named-group');
+    await session.handleText(hello);
+    await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+    utter(session, env);
+    await session.drain();
+
+    expect(control).toHaveBeenCalledWith({ action: 'on', names: ['bulb 1', 'bulb 2'] }, expect.any(AbortSignal));
+    expect(env.sent.filter(message => message.state === 'sentence_start').map(message => message.text)).toEqual([
+      'I’ll check and switch those devices.', 'Tapo bulb 1 is on.', 'Tapo bulb 2 is on.',
+    ]);
+    expect(chat).not.toHaveBeenCalled();
+    expect(archive).not.toHaveBeenCalled();
+    expect(env.logs.join(' ')).not.toContain('bulbs one and two');
+  });
+
   it('acknowledges an approved lights command, then speaks its verified result', async () => {
     const env = makeEnv();
     env.deps.transcribe = async () => 'Could you turn on the lights, please?';

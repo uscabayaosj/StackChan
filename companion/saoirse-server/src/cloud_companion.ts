@@ -337,8 +337,13 @@ export class CloudCompanion implements CompanionService {
         if (!bridge) return send(res, 404, { error: 'Companion endpoint not found.' });
         if (!bridge.authorized(req.headers.authorization ?? '')) return send(res, 401, { error: 'Check the bridge credential.' });
         if (req.method === 'GET' && route === '/home-bridge/poll') {
-          const job = await bridge.claim();
-          return job ? send(res, 200, job) : send(res, 204);
+          const disconnect = new AbortController();
+          const cancel = () => disconnect.abort();
+          res.once('close', cancel);
+          try {
+            const job = await bridge.claim(disconnect.signal);
+            return job ? send(res, 200, job) : send(res, 204);
+          } finally { res.off('close', cancel); }
         }
         if (req.method === 'POST' && route === '/home-bridge/result') {
           await bridge.finish(await json(req));
@@ -411,10 +416,23 @@ export class CloudCompanion implements CompanionService {
           return send(res, 204);
         }
         case 'GET /smart-home':
-          return send(res, 200, { configured: !!this.home, devices: await this.home?.list(AbortSignal.timeout(14000)) ?? [] });
-        case 'POST /smart-home':
-          if (!this.home) throw new RequestError(503, 'Smart Home isn’t connected yet.');
-          return send(res, 200, await this.home.apply(await json(req), AbortSignal.timeout(18000)));
+        case 'POST /smart-home': {
+          const write = req.method === 'POST';
+          if (!this.home) {
+            if (write) throw new RequestError(503, 'Smart Home isn’t connected yet.');
+            return send(res, 200, { configured: false, devices: [] });
+          }
+          const disconnect = new AbortController();
+          const cancel = () => disconnect.abort();
+          res.once('close', cancel);
+          if (res.destroyed) cancel();
+          const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(write ? 42_000 : 34_000)]);
+          try {
+            const result = write ? await this.home.apply(await json(req), signal) :
+              { configured: true, devices: await this.home.list(signal) };
+            return send(res, 200, result);
+          } finally { res.off('close', cancel); }
+        }
         case 'GET /notifications':
           return send(res, 200, { environments: Object.entries(pushEnvironments)
             .filter(([, environment]) => this.push?.supports(environment)).map(([environment]) => environment) });

@@ -55,12 +55,7 @@ struct SmartHomeCommand: Encodable {
         try Task.checkCancellation()
         let latest: SmartHome
         do {
-            do {
-                latest = try await read()
-            } catch let error as CompanionError where error.statusCode == 409 {
-                try await Task.sleep(for: .milliseconds(500))
-                latest = try await read()
-            }
+            latest = try await read()
         } catch {
             try Task.checkCancellation()
             return Result(snapshot: nil, confirmed: false)

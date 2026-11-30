@@ -215,17 +215,22 @@ struct ArchiveSetting: Encodable {
 struct CompanionClient: Equatable {
     let pairing: Pairing
 
-    private static let session: URLSession = {
+    private static let session = makeSession(requestTimeout: 16, resourceTimeout: 20)
+    // Leave enough time for the relay to wait for the bridge slot and verify the result.
+    private static let smartHomeReadSession = makeSession(requestTimeout: 36, resourceTimeout: 36)
+    private static let smartHomeWriteSession = makeSession(requestTimeout: 44, resourceTimeout: 44)
+
+    private static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 16
-        configuration.timeoutIntervalForResource = 20
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
-    }()
+    }
 
-    func get<T: Decodable>(_ path: String, query: [URLQueryItem] = [], timeout: TimeInterval? = nil) async throws -> T {
-        let data = try await request(path, query: query, timeout: timeout)
+    func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
+        let data = try await getData(path, query: query)
         return try Self.decode(data)
     }
 
@@ -240,9 +245,8 @@ struct CompanionClient: Equatable {
         catch { throw CompanionError.message("The relay sent an unexpected response. Check its version.") }
     }
 
-    func send(_ path: String, method: String, query: [URLQueryItem] = [], body: some Encodable,
-              timeout: TimeInterval? = nil) async throws -> Data {
-        try await request(path, method: method, query: query, body: JSONEncoder().encode(body), timeout: timeout)
+    func send(_ path: String, method: String, query: [URLQueryItem] = [], body: some Encodable) async throws -> Data {
+        try await request(path, method: method, query: query, body: JSONEncoder().encode(body))
     }
 
     func delete(_ path: String, query: [URLQueryItem] = []) async throws {
@@ -250,18 +254,23 @@ struct CompanionClient: Equatable {
     }
 
     private func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [],
-                         body: Data? = nil, timeout: TimeInterval? = nil) async throws -> Data {
+                         body: Data? = nil) async throws -> Data {
         var url = pairing.server.appending(path: "api/companion/\(path)")
         if !query.isEmpty { url.append(queryItems: query) }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        if let timeout { request.timeoutInterval = timeout }
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         if let body {
             request.httpBody = body
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await Self.session.data(for: request)
+        let session: URLSession
+        switch (path, method) {
+        case ("smart-home", "GET"): session = Self.smartHomeReadSession
+        case ("smart-home", "POST"): session = Self.smartHomeWriteSession
+        default: session = Self.session
+        }
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw CompanionError.message("The relay didn’t return a response.")
         }
