@@ -7,6 +7,7 @@ struct SmartHomeView: View {
     @State private var resource = CompanionResource<SmartHome>("smart-home")
     @State private var operationError: String?
     @State private var brightnessDrafts: [String: Int] = [:]
+    @State private var pending: (id: UUID, deviceID: String)?
 
     var body: some View {
         List {
@@ -44,15 +45,22 @@ struct SmartHomeView: View {
         .task(id: scenePhase == .active ? device.pairing : nil) {
             if scenePhase == .active { await refresh() }
         }
-        .onChange(of: device.pairing) { brightnessDrafts.removeAll() }
+        .onChange(of: device.pairing) {
+            brightnessDrafts.removeAll()
+            pending = nil
+            operationError = nil
+        }
     }
 
     private func controls(for item: SmartHomeDevice) -> some View {
         Section {
             LabeledContent("State", value: item.state.label)
+            if pending?.deviceID == item.id {
+                ProgressView("Confirming change…")
+            }
             if item.state != .unavailable {
                 Button(item.state == .on ? "Turn off" : "Turn on", systemImage: "power") {
-                    Task { await apply(item, action: item.state == .on ? "off" : "on") }
+                    Task { await apply(item, action: item.state == .on ? .off : .on) }
                 }
                 .disabled(resource.updating)
                 if let level = item.brightnessPercent, item.type == .light, (0...100).contains(level) {
@@ -64,7 +72,7 @@ struct SmartHomeView: View {
                     .accessibilityValue("\(brightnessDrafts[item.id] ?? max(1, level))%")
                     .disabled(resource.updating)
                     if let proposed = brightnessDrafts[item.id] {
-                        Button("Set brightness to \(proposed)%") { Task { await apply(item, action: "brightness", brightness: proposed) } }
+                        Button("Set brightness to \(proposed)%") { Task { await apply(item, action: .brightness, brightness: proposed) } }
                             .disabled(resource.updating)
                     }
                 }
@@ -80,17 +88,36 @@ struct SmartHomeView: View {
         await resource.refresh(using: device.client)
     }
 
-    private func apply(_ item: SmartHomeDevice, action: String, brightness: Int? = nil) async {
+    private func apply(_ item: SmartHomeDevice, action: SmartHomeCommand.Action, brightness: Int? = nil) async {
+        guard pending == nil, let client = device.client else { return }
+        let requestID = UUID()
+        pending = (requestID, item.id)
+        defer { if pending?.id == requestID { pending = nil } }
         operationError = nil
         do {
-            try await resource.perform(using: device.client) { client in
-                struct Command: Encodable { let id: String; let action: String; let brightnessPercent: Int? }
-                _ = try await client.send(resource.path, method: "POST", body: Command(id: item.id, action: action, brightnessPercent: brightness))
+            let command = SmartHomeCommand(id: item.id, action: action, brightnessPercent: brightness)
+            var confirmed = false
+            try await resource.perform(using: client, replacing: { client, snapshot in
+                let result = try await command.perform(in: snapshot) {
+                    let reply = try await client.send(resource.path, method: "POST", body: command, timeout: 20)
+                    return try? CompanionClient.decode(reply)
+                } read: {
+                    try await client.get(resource.path, timeout: 9)
+                }
+                confirmed = result.confirmed
+                return result.snapshot
+            })
+            guard pending?.id == requestID, device.client == client else { return }
+            if confirmed {
+                brightnessDrafts[item.id] = nil
+            } else {
+                operationError = "Saoirse couldn’t confirm the change to \(item.name). Check its state before trying again."
             }
-            brightnessDrafts[item.id] = nil
+        } catch is CancellationError {
+            return
         } catch {
+            guard pending?.id == requestID, device.client == client else { return }
             operationError = error.localizedDescription
-            await resource.refresh(using: device.client)
         }
     }
 }

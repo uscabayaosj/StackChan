@@ -120,6 +120,29 @@ describe('outbound Home Assistant bridge', () => {
     expect(JSON.parse(String(call.mock.calls[0][2]))).toEqual(set);
   });
 
+  it('checks the same device after a failed confirmation without enqueueing another write', async () => {
+    const { sql, call } = database();
+    call.mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{ result: { ok: false } }])
+      .mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{
+        result: { ok: true, states: [{ id: 'light.bulb', state: 'on', brightnessPercent: 49 }] },
+      }]);
+    const result = await HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, signal);
+    expect(result).toMatchObject({ id: 'light.bulb', state: 'on', brightnessPercent: 49 });
+    expect([call.mock.calls[0], call.mock.calls[2]].map(args => JSON.parse(String(args[2])))).toEqual([
+      set, { action: 'read', id: 'light.bulb' },
+    ]);
+  });
+
+  it('keeps reporting an unconfirmed change when the follow-up state remains wrong', async () => {
+    const { sql, call } = database();
+    call.mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{ result: { ok: false } }])
+      .mockResolvedValueOnce([{ id }]).mockResolvedValueOnce([{
+        result: { ok: true, states: [{ id: 'light.bulb', state: 'on', brightnessPercent: 100 }] },
+      }]);
+    await expect(HomeBridge.fromEnvironment(sql, env)!.controls.apply(set, signal)).rejects.toMatchObject({ status: 502 });
+    expect(call).toHaveBeenCalledTimes(4);
+  });
+
   it('cancels a queued action safely when the requesting client aborts',async () => {
     const { sql,call } = database();
     const controller = new AbortController();

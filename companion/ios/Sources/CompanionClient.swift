@@ -61,8 +61,15 @@ struct Pairing: Codable, Hashable {
 
 enum CompanionError: LocalizedError {
     case message(String)
+    case httpResponse(Int, String)
+
+    var statusCode: Int? {
+        if case .httpResponse(let status, _) = self { return status }
+        return nil
+    }
+
     var errorDescription: String? {
-        switch self { case .message(let text): text }
+        switch self { case .message(let text), .httpResponse(_, let text): text }
     }
 }
 
@@ -217,8 +224,8 @@ struct CompanionClient: Equatable {
         return URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
     }()
 
-    func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
-        let data = try await getData(path, query: query)
+    func get<T: Decodable>(_ path: String, query: [URLQueryItem] = [], timeout: TimeInterval? = nil) async throws -> T {
+        let data = try await request(path, query: query, timeout: timeout)
         return try Self.decode(data)
     }
 
@@ -233,8 +240,9 @@ struct CompanionClient: Equatable {
         catch { throw CompanionError.message("The relay sent an unexpected response. Check its version.") }
     }
 
-    func send(_ path: String, method: String, query: [URLQueryItem] = [], body: some Encodable) async throws -> Data {
-        try await request(path, method: method, query: query, body: JSONEncoder().encode(body))
+    func send(_ path: String, method: String, query: [URLQueryItem] = [], body: some Encodable,
+              timeout: TimeInterval? = nil) async throws -> Data {
+        try await request(path, method: method, query: query, body: JSONEncoder().encode(body), timeout: timeout)
     }
 
     func delete(_ path: String, query: [URLQueryItem] = []) async throws {
@@ -242,11 +250,12 @@ struct CompanionClient: Equatable {
     }
 
     private func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [],
-                         body: Data? = nil) async throws -> Data {
+                         body: Data? = nil, timeout: TimeInterval? = nil) async throws -> Data {
         var url = pairing.server.appending(path: "api/companion/\(path)")
         if !query.isEmpty { url.append(queryItems: query) }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
         if let body {
             request.httpBody = body
@@ -258,12 +267,10 @@ struct CompanionClient: Equatable {
         }
         guard (200..<300).contains(http.statusCode) else {
             struct APIError: Decodable { let error: String }
-            if let message = try? JSONDecoder().decode(APIError.self, from: data).error {
-                throw CompanionError.message(message)
-            }
-            let message = http.statusCode == 404 ? "This relay doesn’t have the companion service." :
+            let fallback = http.statusCode == 404 ? "This relay doesn’t have the companion service." :
                 "The relay returned HTTP \(http.statusCode)."
-            throw CompanionError.message(message)
+            let message = (try? JSONDecoder().decode(APIError.self, from: data).error) ?? fallback
+            throw CompanionError.httpResponse(http.statusCode, message)
         }
         return data
     }

@@ -21,6 +21,18 @@ describe('smart home controls', () => {
     expect(parseHomeRequest('Turn off the desk bulb and outlet.')).toBeUndefined();
   });
 
+  it.each(['one', 'two', 'three', 'four'])('matches spoken outlet number %s to an approved numeric name', async (number) => {
+    const digit = ['one', 'two', 'three', 'four'].indexOf(number) + 1;
+    const request = parseHomeRequest(`Turn on bedroom outlet number ${number}`)!;
+    const exchange = vi.fn(async () => [{ id: `switch.outlet_${digit}`, state: 'on' }]);
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify(
+      [1, 2, 3, 4].map(index => ({ id: `switch.outlet_${index}`, name: `Bedroom outlet ${index}` })),
+    ) }, exchange)!;
+    await expect(home.speak(request, signal)).resolves.toBe(`Bedroom outlet ${digit} is on.`);
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect(exchange).toHaveBeenCalledWith({ id: `switch.outlet_${digit}`, action: 'on' }, signal);
+  });
+
   it('switches just the specified outlet and reports its read-back state', async () => {
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 200 }))
@@ -35,6 +47,32 @@ describe('smart home controls', () => {
     expect(request.mock.calls[0][1]).toMatchObject({
       method: 'POST', body: '{"entity_id":"switch.outlet_2"}', redirect: 'error',
     });
+  });
+
+  it('waits for Matter to report the requested state without repeating the command', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(Response.json({ state: 'off' }))
+      .mockResolvedValueOnce(Response.json({ state: 'on' }));
+    const home = HomeControls.fromEnvironment(config, request)!;
+    await expect(home.apply({ id: 'switch.outlet_2', action: 'on' }, signal)).resolves.toMatchObject({ state: 'on' });
+    expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET', 'GET']);
+  });
+
+  it('verifies the state after an ambiguous service failure without resending the command', async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new DOMException('The operation timed out', 'TimeoutError'))
+      .mockResolvedValueOnce(Response.json({ state: 'off' }));
+    const home = HomeControls.fromEnvironment(config, request)!;
+    await expect(home.apply({ id: 'switch.outlet_2', action: 'off' }, signal)).resolves.toMatchObject({ state: 'off' });
+    expect(request.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+  });
+
+  it('keeps explicit Home Assistant service rejections visible', async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const home = HomeControls.fromEnvironment(config, request)!;
+    await expect(home.apply({ id: 'switch.outlet_2', action: 'on' }, signal)).rejects.toMatchObject({ status: 503 });
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it('rejects unapproved entities, dimming outlets and mismatched readback', async () => {

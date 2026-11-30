@@ -26,6 +26,18 @@ final class CompanionResource<Value: Decodable> {
     }
 
     func perform(using client: CompanionClient?, _ operation: (CompanionClient) async throws -> Void) async throws {
+        try await perform(using: client, readAfter: true) { client, _ in
+            try await operation(client)
+            return nil
+        }
+    }
+
+    func perform(using client: CompanionClient?, replacing operation: (CompanionClient, Value?) async throws -> Value?) async throws {
+        try await perform(using: client, readAfter: false, operation)
+    }
+
+    private func perform(using client: CompanionClient?, readAfter: Bool,
+                         _ operation: (CompanionClient, Value?) async throws -> Value?) async throws {
         guard let client, client == self.client else { throw CompanionError.message("Open this page again to connect to Saoirse.") }
         guard !updating else { throw CompanionError.message("Wait for the current update to finish.") }
         let update = UUID()
@@ -33,8 +45,13 @@ final class CompanionResource<Value: Decodable> {
         revision += 1
         problem = nil
         defer { if updateID == update { updateID = nil } }
-        try await operation(client)
-        if updateID == update { await read(using: client) }
+        let replacement = try await operation(client, value)
+        guard updateID == update, !Task.isCancelled else { throw CancellationError() }
+        if let replacement {
+            value = replacement
+        } else if readAfter {
+            await read(using: client)
+        }
     }
 
     private func read(using client: CompanionClient) async {

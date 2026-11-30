@@ -413,7 +413,7 @@ export class CloudCompanion implements CompanionService {
           return send(res, 200, { configured: !!this.home, devices: await this.home?.list(AbortSignal.timeout(14000)) ?? [] });
         case 'POST /smart-home':
           if (!this.home) throw new RequestError(503, 'Smart Home isn’t connected yet.');
-          return send(res, 200, await this.home.apply(await json(req), AbortSignal.timeout(14000)));
+          return send(res, 200, await this.home.apply(await json(req), AbortSignal.timeout(18000)));
         case 'GET /notifications':
           return send(res, 200, { environments: Object.entries(pushEnvironments)
             .filter(([, environment]) => this.push?.supports(environment)).map(([environment]) => environment) });

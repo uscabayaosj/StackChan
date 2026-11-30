@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { RequestError } from './companion.js';
 
 type HomeDevice = { id: string; name: string; type: 'light' | 'switch'; dimmable: boolean };
@@ -8,8 +9,12 @@ export type HomeState = Omit<HomeDevice, 'dimmable'> & {
 type Action = 'on' | 'off' | 'brightness';
 export type HomeRequest = { action: Action | 'status'; name: string; brightnessPercent?: number } | { action: 'list' };
 
+const outletNumbers: Record<string, string> = { one: '1', two: '2', three: '3', four: '4' };
+
 function alias(value: string): string {
-  return value.trim().toLowerCase().replace(/^(?:the|my)\s+/, '').replace(/\s+/g, ' ');
+  return value.trim().toLowerCase().replace(/^(?:the|my)\s+/, '').replace(/\s+/g, ' ')
+    .replace(/\boutlet (?:number )?(one|two|three|four|[1-4])$/, (_, number: string) =>
+      `outlet ${outletNumbers[number] ?? number}`);
 }
 
 export function parseHomeRequest(text: string): HomeRequest | undefined {
@@ -32,12 +37,23 @@ export function parseHomeRequest(text: string): HomeRequest | undefined {
   return { name, action: 'status' };
 }
 
-export type HomeCommand =
-  | { action: 'list'; ids: string[] }
-  | { action: 'read' | 'on' | 'off'; id: string }
+type HomeWrite =
+  | { action: 'on' | 'off'; id: string }
   | { action: 'brightness'; id: string; brightnessPercent: number };
+export type HomeCommand = HomeWrite | { action: 'read'; id: string } | { action: 'list'; ids: string[] };
 export type HomeExchange = (command: HomeCommand, signal: AbortSignal) => Promise<unknown>;
+type HomeReadback = Pick<HomeState, 'id' | 'state' | 'brightnessPercent'>;
 const entityId = /^(?:light|switch)\.[a-z0-9_]{1,80}$/;
+
+function targetState(command: HomeWrite): 'on' | 'off' {
+  return command.action === 'off' || command.action === 'brightness' && command.brightnessPercent === 0 ? 'off' : 'on';
+}
+
+function matchesTarget(command: HomeWrite, measured: HomeReadback): boolean {
+  return measured.state === targetState(command) &&
+    (command.action !== 'brightness' || measured.state === 'off' ||
+      measured.brightnessPercent !== undefined && Math.abs(measured.brightnessPercent - command.brightnessPercent) <= 1);
+}
 
 function approvedDevices(env: NodeJS.ProcessEnv): HomeDevice[] | undefined {
   try {
@@ -72,20 +88,20 @@ function haExchange(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, local: bool
   if (url.username || url.password || url.pathname !== '/' || url.search || url.hash) return;
   if (local ? !['http:', 'https:'].includes(url.protocol) || !privateHost(url.hostname) : url.protocol !== 'https:') return;
 
-  async function request(path: string, signal: AbortSignal, body?: Record<string, unknown>) {
-    const response = await fetchImpl(`${url.origin}/api/${path}`, {
+  function request(path: string, signal: AbortSignal, body?: Record<string, unknown>) {
+    return fetchImpl(`${url.origin}/api/${path}`, {
       method: body ? 'POST' : 'GET', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new RequestError(503, 'Saoirse could not reach Home Assistant.');
-    }
-    return response;
   }
-  async function read(id: string, signal: AbortSignal) {
+  async function read(id: string, signal: AbortSignal): Promise<HomeReadback> {
     try {
-      const value = await (await request(`states/${id}`, signal)).json();
+      const response = await request(`states/${id}`, signal);
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { id, state: 'unavailable' };
+      }
+      const value = await response.json();
       const state = value?.state === 'on' || value?.state === 'off' ? value.state : 'unavailable';
       const brightness = value?.attributes?.brightness;
       return { id, state, brightnessPercent: state === 'on' && Number.isFinite(brightness) && brightness >= 0 && brightness <= 255
@@ -94,14 +110,36 @@ function haExchange(env: NodeJS.ProcessEnv, fetchImpl: typeof fetch, local: bool
   }
   return async (command, signal) => {
     if (command.action === 'list') return Promise.all(command.ids.map(id => read(id, signal)));
-    if (command.action !== 'read') {
-      const target = command.action === 'off' || command.action === 'brightness' && command.brightnessPercent === 0 ? 'off' : 'on';
-      const domain = command.id.split('.')[0];
-      const body = { entity_id: command.id, ...(command.action === 'brightness' && target === 'on' ? { brightness_pct: command.brightnessPercent } : {}) };
+    if (command.action === 'read') return [await read(command.id, signal)];
+
+    const target = targetState(command);
+    const domain = command.id.split('.')[0];
+    const body = { entity_id: command.id, ...(command.action === 'brightness' && target === 'on' ? { brightness_pct: command.brightnessPercent } : {}) };
+    try {
       const response = await request(`services/${domain}/turn_${target}`, signal, body);
       await response.body?.cancel();
+      if (!response.ok && response.status < 500 && response.status !== 408) {
+        throw new RequestError(503, 'Home Assistant did not accept the smart-home command.');
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof RequestError) throw error;
+      // A timeout or lost response can follow an applied command. Only read the state.
     }
-    return [await read(command.id, signal)];
+
+    const confirmation = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    let measured: HomeReadback = { id: command.id, state: 'unavailable' };
+    try {
+      while (!confirmation.aborted) {
+        measured = await read(command.id, confirmation);
+        if (matchesTarget(command, measured)) break;
+        await delay(250, undefined, { signal: confirmation });
+      }
+    } catch (error) {
+      if (!confirmation.aborted) throw error;
+    }
+    signal.throwIfAborted();
+    return [measured];
   };
 }
 
@@ -169,12 +207,7 @@ export class HomeControls {
         dimmable && row.state === 'on' && validPercent(row.brightnessPercent) ? row.brightnessPercent : undefined;
       return { id, name, type, state: row.state as HomeState['state'], brightnessPercent };
     });
-    if (command.action !== 'list' && command.action !== 'read') {
-      const target = command.action === 'off' || command.action === 'brightness' && command.brightnessPercent === 0 ? 'off' : 'on';
-      const measured = states[0];
-      if (measured.state !== target || command.action === 'brightness' && target === 'on' &&
-          (measured.brightnessPercent === undefined || Math.abs(measured.brightnessPercent - command.brightnessPercent) > 1)) throw unconfirmed();
-    }
+    if (command.action !== 'list' && command.action !== 'read' && !matchesTarget(command, states[0])) throw unconfirmed();
     return states;
   }
 

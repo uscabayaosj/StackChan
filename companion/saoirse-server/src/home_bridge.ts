@@ -75,6 +75,25 @@ export class HomeBridge {
   }
 
   private async exchange(command: HomeCommand, signal: AbortSignal): Promise<HomeState[]> {
+    const result = await this.runJob(command, signal);
+    if (result?.ok) return result.states;
+
+    const unconfirmed = new RequestError(502, 'The home bridge could not confirm the device state.');
+    if (command.action === 'list' || command.action === 'read') throw unconfirmed;
+
+    // A worker can acknowledge a failed confirmation after the outlet has changed.
+    // Its completed job is consumed before we enqueue a fresh read of the same entity.
+    try {
+      const confirmation = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
+      const observed = await this.runJob({ action: 'read', id: command.id }, confirmation);
+      if (observed?.ok) return this.controls.confirm(command, observed.states);
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+    }
+    throw unconfirmed;
+  }
+
+  private async runJob(command: HomeCommand, signal: AbortSignal): Promise<WorkerReadback> {
     signal.throwIfAborted();
     const id = randomUUID();
     const until = Date.now() + 13_000;
@@ -98,9 +117,7 @@ export class HomeBridge {
           WHERE slot AND id = ${id} AND state = 'done' AND expires_at > clock_timestamp() RETURNING result`;
         if (answer) {
           received = true;
-          const result = answer.result as WorkerReadback;
-          if (!result?.ok) throw new RequestError(502, 'The home bridge could not confirm the device state.');
-          return result.states;
+          return answer.result as WorkerReadback;
         }
         await delay(350, undefined, { signal });
       }
