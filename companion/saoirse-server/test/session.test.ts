@@ -67,6 +67,79 @@ it('routes paired companion utility turns directly and keeps saved note content 
   expect(history).toHaveLength(0);
 });
 
+describe('Saved reminder clarification', () => {
+  const reminder = 'Okay. Remind me today at 10:00 PM-- 10:00 AM to pick up the parcel';
+
+  async function setup() {
+    const env = makeEnv();
+    const elapsed = env.deps.now;
+    env.deps.now = () => Date.UTC(2026, 10, 30, 9, 36) + elapsed();
+    env.deps.config.deviceTz = 'Europe/London';
+    let speech = '';
+    env.deps.transcribe = async () => speech;
+    const chat = vi.spyOn(env.deps, 'chat');
+    const archive = env.deps.archiveTurn = vi.fn();
+    const save = env.deps.personalAction = vi.fn<NonNullable<SessionDeps['personalAction']>>(
+      async () => 'I saved your reminder in the companion app.');
+    const session = new Session(env.socket, env.deps, 'companion-reminder-clarification');
+    await session.handleText(hello);
+    async function ask(text: string) {
+      speech = text;
+      env.advance(1000);
+      await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+      utter(session, env);
+      await session.drain();
+    }
+    return { ...env, session, ask, chat, archive, save };
+  }
+
+  it('saves the original task at the chosen time and keeps both turns private', async () => {
+    const env = await setup();
+    await env.ask(reminder);
+    expect(env.save).not.toHaveBeenCalled();
+    await env.ask('In the morning');
+    expect(env.save).toHaveBeenCalledOnce();
+    expect(env.save).toHaveBeenCalledWith({
+      action: 'create', kind: 'reminder', text: 'pick up the parcel', dueAt: Date.UTC(2026, 10, 30, 10),
+    }, expect.any(AbortSignal));
+    expect(env.sent.filter(message => message.state === 'sentence_start').map(message => message.text)).toEqual([
+      'Did you mean in the morning or in the evening?', 'I saved your reminder in the companion app.',
+    ]);
+    expect(env.sent.filter(message => message.type === 'stt').map(message => message.text)).toEqual([
+      'Saoirse controls', 'Saoirse controls',
+    ]);
+    expect(env.logs.join(' ')).not.toMatch(/pick up the parcel|In the morning/);
+    expect(env.chat).not.toHaveBeenCalled();
+    expect(env.archive).not.toHaveBeenCalled();
+    expect(env.session.history).toEqual([]);
+    await env.ask('In the morning');
+    expect(env.save).toHaveBeenCalledOnce();
+  });
+
+  it('cancels the draft privately and cannot save it with a later answer', async () => {
+    const env = await setup();
+    await env.ask(reminder);
+    await env.ask('Cancel that reminder');
+    expect(env.sent).toContainEqual(expect.objectContaining({
+      state: 'sentence_start', text: 'Okay, I won’t set that reminder.',
+    }));
+    expect(env.archive).not.toHaveBeenCalled();
+    await env.ask('In the morning');
+    expect(env.save).not.toHaveBeenCalled();
+  });
+
+  it('drops a draft when the conversation moves on or the reply expires', async () => {
+    const env = await setup();
+    await env.ask(reminder);
+    await env.ask('What is the weather like?');
+    await env.ask('In the morning');
+    await env.ask(reminder);
+    env.advance(90_001);
+    await env.ask('In the morning');
+    expect(env.save).not.toHaveBeenCalled();
+  });
+});
+
 describe('Private departure planning', () => {
   async function setup() {
     const env = makeEnv();

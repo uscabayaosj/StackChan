@@ -2,13 +2,15 @@ import { Temporal } from '@js-temporal/polyfill';
 import { localHourMinute, spokenTime } from './clock.js';
 import { MAX_PERSONAL_REMINDER_DAYS, MAX_PERSONAL_TEXT } from './personal_tasks.js';
 
+export type ReminderTimeChoice = { text: string; amDueAt?: number; pmDueAt?: number; midnightOrNoon?: true };
+
 export type PersonalRequest =
   | { action: 'list'; kind: 'note' | 'reminder' }
   | { action: 'create'; kind: 'note'; text: string }
   | { action: 'create'; kind: 'reminder'; text: string; dueAt: number }
-  | { action: 'clarify'; message: string };
+  | { action: 'clarify'; message: string; reminderTimeChoice?: ReminderTimeChoice };
 
-const PREFIX = /^(?:(?:(?:hi|hey)[\s,]+)?(?:saoirse|stack[\s-]*chan)[\s,.:!?-]+)?(?:please[\s,]+)?(?:(?:can|could|would) you\s+)?/i;
+const PREFIX = /^(?:(?:okay|ok)[\s,.:!?-]+)?(?:(?:(?:hi|hey)[\s,]+)?(?:saoirse|stack[\s-]*chan)[\s,.:!?-]+)?(?:please[\s,]+)?(?:(?:can|could|would) you\s+)?/i;
 const LIST = /^(?:what are|list|show(?: me)?|read(?: me)?)\s+my\s+(?:(?:saved\s+)?(notes)|saved\s+(reminders))[.!?]*$/i;
 const NOTE = /^(?:make|take|add|write)(?: me)? a note\b(?:\s+(?:that|saying)\b)?[\s,:-]*/i;
 const REMINDER = /^(?:remind me|set a reminder)\b[\s,:-]*/i;
@@ -22,6 +24,20 @@ const SMALL = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'e
   'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen'];
 const TENS = ['twenty', 'thirty', 'forty', 'fifty'];
 const DATE_TIME_PROMPT = 'What date and time should I use? Say the whole reminder again with both, for example tomorrow at nine in the morning.';
+const FUTURE_PROMPT = `Give me a future date and time within ${MAX_PERSONAL_REMINDER_DAYS} days.`;
+const TIME_CHOICE_PROMPT = 'Did you mean in the morning or in the evening?';
+const TWELVE_CHOICE_PROMPT = 'Did you mean midnight or noon?';
+const PERIOD_SUFFIX = String.raw`(?:\s*[ap]\.?\s*m\.?|\s+in the (?:morning|afternoon|evening))`;
+const TIME_PERIOD = new RegExp(`${PERIOD_SUFFIX}$`);
+const TIME_ALTERNATIVES = new RegExp(`^(.+?${PERIOD_SUFFIX})(?:\\s+or\\s+|\\s*[-–—]+\\s*)(.+)$`);
+const AM_REPLY = /^a\.?\s*m\.?$/;
+const PM_REPLY = /^p\.?\s*m\.?$/;
+const MORNING_REPLY = /^(?:in the )?morning$/;
+const EVENING_REPLY = /^(?:(?:in the )?(?:afternoon|evening)|(?:at )?night)$/;
+const CANCEL_REPLY = /^(?:cancel(?: (?:it|(?:the|that) reminder))?|never mind|forget it)$/;
+
+type Clock = { hour: number; minute: number };
+type ParsedClock = Clock & { period?: 'am' | 'pm'; ambiguous?: true };
 
 function numberWord(value: string): number {
   if (/^\d+$/.test(value)) return Number(value);
@@ -33,25 +49,41 @@ function numberWord(value: string): number {
   return ten >= 0 && one >= 0 && one <= 9 ? (ten + 2) * 10 + one : -1;
 }
 
-function parseTime(value: string): { hour: number; minute: number } | undefined {
+function parseTime(value: string): ParsedClock | undefined {
   const text = value.trim();
   if (text === 'noon' || text === 'midday') return { hour: 12, minute: 0 };
   if (text === 'midnight') return { hour: 0, minute: 0 };
-  const period = /\s*([ap])\.?\s*m\.?$|\s+in the (morning|afternoon|evening)$/.exec(text);
-  const early = period?.[1] === 'a' || period?.[2] === 'morning';
+  const period = TIME_PERIOD.exec(text);
   const clock = text.slice(0, period?.index ?? text.length);
   const parts = /^(\d{1,2}|[a-z]+)(?:(?::|\s+)(\d{1,2}|[a-z]+(?:[- ][a-z]+)?))?$/.exec(clock);
   if (!parts) return;
-  let hour = numberWord(parts[1]);
+  const hour = numberWord(parts[1]);
   const minute = parts[2] === undefined ? 0 : numberWord(parts[2]);
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return;
   if (period) {
     if (hour < 1 || hour > 12) return;
-    hour = hour % 12 + (early ? 0 : 12);
-  } else if (hour <= 12 && !/^0\d?:\d{2}$/.test(clock)) {
-    return;
+    const suffix = period[0].trim();
+    const early = AM_REPLY.test(suffix) || MORNING_REPLY.test(suffix);
+    return { hour: hour % 12 + (early ? 0 : 12), minute, period: early ? 'am' : 'pm' };
   }
+  if (hour <= 12 && !/^0\d?:\d{2}$/.test(clock)) return hour === 0 ? undefined : { hour, minute, ambiguous: true };
   return { hour, minute };
+}
+
+function parseClockOptions(value: string): { exact: Clock } | { am: Clock; pm: Clock } | undefined {
+  const time = parseTime(value);
+  if (time?.ambiguous) {
+    const { hour, minute } = time;
+    return { am: { hour: hour % 12, minute }, pm: { hour: hour % 12 + 12, minute } };
+  }
+  if (time) return { exact: time };
+  const alternatives = TIME_ALTERNATIVES.exec(value);
+  if (!alternatives) return;
+  const first = parseTime(alternatives[1]);
+  const second = parseTime(alternatives[2]);
+  if (!first?.period || !second?.period || first.period === second.period ||
+      first.hour % 12 !== second.hour % 12 || first.minute !== second.minute) return;
+  return first.period === 'am' ? { am: first, pm: second } : { am: second, pm: first };
 }
 
 function localDate(value: string, today: Temporal.PlainDate): Temporal.PlainDate {
@@ -64,18 +96,38 @@ function localDate(value: string, today: Temporal.PlainDate): Temporal.PlainDate
     month: MONTHS.indexOf(month) + 1, year: Number(year) }, { overflow: 'reject' });
 }
 
-function dueTime(phrase: string, now: number, zone: string): number | undefined {
-  const value = phrase.trim().toLowerCase().replace(/[!?]+$/, '').replace(/\.$/, '');
+function cleanReply(phrase: string): string {
+  return phrase.trim().toLowerCase().replace(/[.!?]+$/, '').trimEnd();
+}
+
+function toEpoch(date: Temporal.PlainDate, { hour, minute }: Clock, zone: string): number | undefined {
+  try {
+    return date.toPlainDateTime({ hour, minute }).toZonedDateTime(zone, { disambiguation: 'reject' }).epochMilliseconds;
+  } catch {
+    return;
+  }
+}
+
+function dueTime(phrase: string, now: number, zone: string): { dueAt: number } | Omit<ReminderTimeChoice, 'text'> | undefined {
+  const value = cleanReply(phrase);
   const dayFirst = DAY_THEN_TIME.exec(value);
   const timeFirst = dayFirst ? undefined : TIME_THEN_DAY.exec(value);
   const day = dayFirst?.[1] ?? timeFirst?.[2];
   const clock = dayFirst?.[2] ?? timeFirst?.[1];
   if (!day || !clock) return;
-  const time = parseTime(clock);
-  if (!time) return;
+  const times = parseClockOptions(clock);
+  if (!times) return;
   try {
     const today = Temporal.Instant.fromEpochMilliseconds(now).toZonedDateTimeISO(zone).toPlainDate();
-    return localDate(day, today).toPlainDateTime(time).toZonedDateTime(zone, { disambiguation: 'reject' }).epochMilliseconds;
+    const date = localDate(day, today);
+    if ('exact' in times) {
+      const dueAt = toEpoch(date, times.exact, zone);
+      return dueAt === undefined ? undefined : { dueAt };
+    }
+    return {
+      amDueAt: toEpoch(date, times.am, zone), pmDueAt: toEpoch(date, times.pm, zone),
+      midnightOrNoon: times.am.hour === 0 ? true : undefined,
+    };
   } catch {
     return;
   }
@@ -83,6 +135,27 @@ function dueTime(phrase: string, now: number, zone: string): number | undefined 
 
 function validText(text: string): boolean {
   return text.length > 0 && text.length <= MAX_PERSONAL_TEXT;
+}
+
+function isFutureReminder(dueAt: number | undefined, now: number): dueAt is number {
+  return dueAt !== undefined && dueAt > now && dueAt <= now + MAX_PERSONAL_REMINDER_DAYS * 86_400_000;
+}
+
+export function resolvePersonalReminderChoice(text: string, choice: ReminderTimeChoice, now: number): PersonalRequest | undefined {
+  const reply = cleanReply(text.trim().replace(PREFIX, ''));
+  if (CANCEL_REPLY.test(reply)) return { action: 'clarify', message: 'Okay, I won’t set that reminder.' };
+  const morning = MORNING_REPLY.test(reply);
+  const evening = EVENING_REPLY.test(reply);
+  if (choice.midnightOrNoon && (morning || evening)) {
+    return { action: 'clarify', message: TWELVE_CHOICE_PROMPT, reminderTimeChoice: choice };
+  }
+  const am = AM_REPLY.test(reply) || morning || choice.midnightOrNoon && /^(?:at )?midnight$/.test(reply);
+  const pm = PM_REPLY.test(reply) || evening || choice.midnightOrNoon && /^(?:at )?(?:noon|midday)$/.test(reply);
+  const period = am ? 'am' : pm ? 'pm' : undefined;
+  if (!period) return;
+  const dueAt = period === 'am' ? choice.amDueAt : choice.pmDueAt;
+  if (!isFutureReminder(dueAt, now)) return { action: 'clarify', message: DATE_TIME_PROMPT };
+  return { action: 'create', kind: 'reminder', text: choice.text, dueAt };
 }
 
 export function parsePersonalRequest(text: string, now: number, zone: string): PersonalRequest | undefined {
@@ -102,17 +175,28 @@ export function parsePersonalRequest(text: string, now: number, zone: string): P
   const scheduleFirst = taskFirst ? undefined : /^(.+?)\s+(?:to|about)\s+(.+)$/is.exec(rest);
   const schedule = scheduleFirst?.[1] ?? taskFirst?.[2];
   const content = (scheduleFirst?.[2] ?? taskFirst?.[1] ?? '').trim();
-  const dueAt = schedule ? dueTime(schedule, now, zone) : undefined;
-  if (dueAt === undefined) {
+  const requestedTime = schedule ? dueTime(schedule, now, zone) : undefined;
+  if (!requestedTime) {
     // Short countdown-style reminders still go through the robot's normal tools.
     if (RELATIVE_TIME.test(schedule ?? rest)) return;
     return { action: 'clarify', message: DATE_TIME_PROMPT };
   }
-  if (dueAt <= now || dueAt > now + MAX_PERSONAL_REMINDER_DAYS * 86_400_000) {
-    return { action: 'clarify', message: `Give me a future date and time within ${MAX_PERSONAL_REMINDER_DAYS} days.` };
+  const missingText = 'Say the reminder again with a short description.';
+  if ('dueAt' in requestedTime) {
+    const { dueAt } = requestedTime;
+    if (!isFutureReminder(dueAt, now)) return { action: 'clarify', message: FUTURE_PROMPT };
+    if (!validText(content)) return { action: 'clarify', message: missingText };
+    return { action: 'create', kind: 'reminder', text: content, dueAt };
   }
-  if (!validText(content)) return { action: 'clarify', message: 'Say the reminder again with a short description.' };
-  return { action: 'create', kind: 'reminder', text: content, dueAt };
+  const amDueAt = isFutureReminder(requestedTime.amDueAt, now) ? requestedTime.amDueAt : undefined;
+  const pmDueAt = isFutureReminder(requestedTime.pmDueAt, now) ? requestedTime.pmDueAt : undefined;
+  if (amDueAt === undefined && pmDueAt === undefined) return { action: 'clarify', message: FUTURE_PROMPT };
+  if (!validText(content)) return { action: 'clarify', message: missingText };
+  const { midnightOrNoon } = requestedTime;
+  return {
+    action: 'clarify', message: midnightOrNoon ? TWELVE_CHOICE_PROMPT : TIME_CHOICE_PROMPT,
+    reminderTimeChoice: { text: content, amDueAt, pmDueAt, midnightOrNoon },
+  };
 }
 
 export function formatPersonalDueAt(timestamp: number, zone: string): string {

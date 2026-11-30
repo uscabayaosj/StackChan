@@ -21,7 +21,7 @@ import type { CalendarChange, ICloudCalendar } from './icloud_calendar.js';
 import { makeLiveCard, type LiveCard, type LiveCardItem } from './live_cards.js';
 import { RequestError } from './companion.js';
 import { parseHomeRequest, type HomeRequest } from './home_control.js';
-import { parsePersonalRequest, type PersonalRequest } from './personal_request.js';
+import { parsePersonalRequest, resolvePersonalReminderChoice, type PersonalRequest, type ReminderTimeChoice } from './personal_request.js';
 import { parseRoomRequest, type RoomRuleInput } from './room_monitor.js';
 
 export interface SessionSocket {
@@ -197,6 +197,7 @@ export class Session {
   private utterPeakRms = 0;
   private lastTransport?: Record<string, unknown>;
   private directionsQuestion?: { route: DirectionsQuery; expiresAt: number };
+  private reminderTimeChoice?: { choice: ReminderTimeChoice; expiresAt: number };
   private departureOriginUntil = -Infinity;
   private assistantFollowUpUntil = -Infinity;
   private readonly calendar?: CalendarConversation;
@@ -423,7 +424,12 @@ export class Session {
     const now = this.deps.now();
     const assistantTask = assistantRequest(text) ?? (now < this.assistantFollowUpUntil ? text : undefined);
     this.assistantFollowUpUntil = -Infinity;
-    const personalRequest = this.deps.personalAction && parsePersonalRequest(text, now, this.deps.config.deviceTz);
+    const pendingReminder = this.reminderTimeChoice;
+    this.reminderTimeChoice = undefined;
+    const personalRequest = this.deps.personalAction && (parsePersonalRequest(text, now, this.deps.config.deviceTz) ??
+      (pendingReminder && now < pendingReminder.expiresAt
+        ? resolvePersonalReminderChoice(text, pendingReminder.choice, now)
+        : undefined));
     const roomRequest = this.deps.setRoomRule && parseRoomRequest(text);
     const homeRequest = this.deps.homeControl && parseHomeRequest(text);
     const privateUtility = !!(personalRequest || roomRequest || homeRequest);
@@ -446,7 +452,10 @@ export class Session {
 
     const localTime = formatLocalTime(new Date(this.deps.now()), this.deps.config.deviceTz);
     const { hour, minute } = localHourMinute(new Date(this.deps.now()), this.deps.config.deviceTz);
-    const system = `${SYSTEM_PROMPT}${this.deps.persona ? `\nOwner’s persona preferences: ${this.deps.persona}` : ''}\nRobot tools currently available: ${this.mcp.tools.map(tool => tool.name).join(', ') || 'none confirmed yet'}.\n\nCurrent local time: ${localTime} (say it as: ${spokenTime(hour, minute)})`;
+    const savedReminders = this.deps.personalAction
+      ? '\nDated reminders use the companion’s saved reminders and can persist across restarts. If a dated reminder reaches general chat, ask for the whole reminder with a date and time so the companion can save it. Use on-device reminders for relative countdowns.'
+      : '';
+    const system = `${SYSTEM_PROMPT}${savedReminders}${this.deps.persona ? `\nOwner’s persona preferences: ${this.deps.persona}` : ''}\nRobot tools currently available: ${this.mcp.tools.map(tool => tool.name).join(', ') || 'none confirmed yet'}.\n\nCurrent local time: ${localTime} (say it as: ${spokenTime(hour, minute)})`;
     const acc = new SentenceAccumulator();
     let emotionSent = false;
     let ttsStarted = false;
@@ -547,16 +556,20 @@ export class Session {
         this.lastTransport = undefined;
         this.directionsQuestion = undefined;
         this.calendar?.reset();
-        try {
-          full = await callWithDeadline('Saoirse controls', homeRequest ? 14000 : 9000, signal, async s => {
-            if (personalRequest && this.deps.personalAction) return this.deps.personalAction(personalRequest, s);
-            if (roomRequest && this.deps.setRoomRule) return this.deps.setRoomRule(roomRequest, s);
-            if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);
-            return 'This control is unavailable on this connection.';
-          });
-        } catch (error) {
-          if (signal.aborted) return;
-          full = error instanceof RequestError ? error.message : 'I couldn’t confirm that request. Check the companion app before trying again.';
+        if (personalRequest?.action === 'clarify') {
+          full = personalRequest.message;
+        } else {
+          try {
+            full = await callWithDeadline('Saoirse controls', homeRequest ? 14000 : 9000, signal, async s => {
+              if (personalRequest && this.deps.personalAction) return this.deps.personalAction(personalRequest, s);
+              if (roomRequest && this.deps.setRoomRule) return this.deps.setRoomRule(roomRequest, s);
+              if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);
+              return 'This control is unavailable on this connection.';
+            });
+          } catch (error) {
+            if (signal.aborted) return;
+            full = error instanceof RequestError ? error.message : 'I couldn’t confirm that request. Check the companion app before trying again.';
+          }
         }
         if (signal.aborted || this.abortRequested) return;
         await flushText();
@@ -929,6 +942,10 @@ export class Session {
         }
         if (this.socket.isOpen) {
           if (completed && !this.abortRequested && !signal.aborted && assistantDirectionsCard) this.sendCard(assistantDirectionsCard);
+          if (completed && !this.abortRequested && !signal.aborted &&
+              personalRequest?.action === 'clarify' && personalRequest.reminderTimeChoice) {
+            this.reminderTimeChoice = { choice: personalRequest.reminderTimeChoice, expiresAt: this.deps.now() + 90_000 };
+          }
           this.deps.log(`reply timing: route ${replyRoute}, first audio ${firstAudioAt === undefined ? 'none' : firstAudioAt - replyStartedAt + ' ms'}, voiced ${audioFrames * FRAME_MS} ms, stop ${this.deps.now() - replyStartedAt} ms`);
           this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'stop' });
           // Echo guard only after a reply that played out; after an abort the device already
