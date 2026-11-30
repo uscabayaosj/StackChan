@@ -319,7 +319,8 @@ export class CloudCompanion implements CompanionService {
   }
 
   async homeControl(request: HomeRequest, signal: AbortSignal): Promise<string> {
-    return this.home ? this.home.speak(request, signal) : 'Smart Home isn’t connected yet.';
+    return this.home ? this.home.speak(request, signal, outcome => console.info(`[smart home] ${outcome}`)) :
+      'Smart Home isn’t connected yet.';
   }
 
   private async latestDirections(): Promise<DirectionsHandoff | null> {

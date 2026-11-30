@@ -18,6 +18,27 @@ function alias(value: string): string {
       `${device} ${deviceNumbers[number] ?? number}`);
 }
 
+function lightWords(name: string): string {
+  return name.replace(/[.,:‐‑–—-]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function numberedLightAlias(name: string): { number: string; tapo: boolean } | undefined {
+  const match = /^(?:(tapo|tap o|tap oh|tap a|tappo|taco|tp link tapo) )?(?:bulb|light(?: bulb)?) (?:(?:number|no) |# ?)?(one|won|two|three|four|[1-4])$/
+    .exec(lightWords(name));
+  if (match) {
+    const spoken = match[2];
+    return { number: spoken === 'won' ? '1' : deviceNumbers[spoken] ?? spoken, tapo: Boolean(match[1]) };
+  }
+}
+
+function matchesLightAlias(device: HomeDevice, lookup: { number: string; tapo: boolean }): boolean {
+  if (device.type !== 'light') return false;
+  const name = lightWords(alias(device.name));
+  if (lookup.tapo && !/^(?:tp link )?tapo\b/.test(name)) return false;
+  const number = /(?:^| )#?(one|two|three|four|[1-4])$/.exec(name)?.[1];
+  return number !== undefined && (deviceNumbers[number] ?? number) === lookup.number;
+}
+
 export function parseHomeRequest(text: string): HomeRequest | undefined {
   const words = text.trim()
     .replace(/^(?:(?:okay|ok)[\s,.!?]+)?(?:(?:(?:hi|hey)[,\s]+)?(?:stack[ -]?(?:chan|chen)|saoirse)[\s,.!?]+)?/i, '')
@@ -34,7 +55,7 @@ export function parseHomeRequest(text: string): HomeRequest | undefined {
   const target = dim?.[1] ?? prefixAction?.[2] ?? suffixAction?.[1] ?? state?.[1];
   if (!target) {
     const name = alias(command);
-    if (/^tapo bulb [1-4]$/.test(name)) return { action: 'status', name };
+    if (numberedLightAlias(name)) return { action: 'status', name };
     return;
   }
   if (target.length > 80 || /\b(?:and|then|or|your|saoirse|stack[ -]?chan)\b/i.test(target)) return;
@@ -235,17 +256,38 @@ export class HomeControls {
     return (await this.execute(input, signal))[0];
   }
 
-  async speak(request: HomeRequest, signal: AbortSignal): Promise<string> {
+  async speak(request: HomeRequest, signal: AbortSignal, report?: (outcome: string) => void): Promise<string> {
     if (request.action === 'list') return `The approved devices are ${this.devices.map(device => device.name).join(', ')}.`;
     try {
       if (lightGroup.test(request.name)) return await this.speakLights(request.action, signal);
-      const device = this.devices.find(candidate => alias(candidate.name) === request.name);
-      if (!device) return 'I couldn’t match that name to an approved smart-home device.';
+      const exact = this.devices.find(candidate => alias(candidate.name) === request.name);
+      let device = exact;
+      if (!device) {
+        const lookup = numberedLightAlias(request.name);
+        if (lookup) {
+          const matches = this.devices.filter(candidate => matchesLightAlias(candidate, lookup));
+          if (matches.length > 1) {
+            report?.('numbered light alias is ambiguous');
+            return `I found more than one approved light numbered ${lookup.number}. Say the full name of the one you want.`;
+          }
+          device = matches[0];
+        }
+      }
+      if (!device) {
+        report?.('no approved device matched');
+        return 'I couldn’t match that name to an approved smart-home device.';
+      }
       const [state] = await this.execute({ ...request, action: request.action === 'status' ? 'read' : request.action, id: device.id }, signal);
-      if (state.state === 'unavailable') return `I couldn’t read ${device.name} just now.`;
+      if (state.state === 'unavailable') {
+        report?.('device state unavailable');
+        return `I couldn’t read ${device.name} just now.`;
+      }
+      report?.(`${request.action} confirmed via ${exact ? 'device name' : 'numbered light alias'}`);
       return request.action === 'brightness' && state.state === 'on'
         ? `${device.name} is set to ${state.brightnessPercent} percent.` : `${device.name} is ${state.state}.`;
     } catch (error) {
+      report?.(signal.aborted ? 'request interrupted' : error instanceof RequestError
+        ? `request failed with code ${error.status}` : 'request could not be confirmed');
       return error instanceof RequestError ? error.message : 'The smart-home request couldn’t be confirmed.';
     }
   }

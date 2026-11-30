@@ -25,7 +25,63 @@ describe('smart home controls', () => {
 
   it('treats a bare numbered Tapo bulb name as a status request', () => {
     expect(parseHomeRequest('Tapo bulb one?')).toEqual({ action: 'status', name: 'tapo bulb 1' });
+    expect(parseHomeRequest('Tap oh—bulb one?')).toEqual({ action: 'status', name: 'tap oh—bulb 1' });
+    expect(parseHomeRequest('Light one?')).toEqual({ action: 'status', name: 'light one' });
     expect(parseHomeRequest('Switch on your lights, please.')).toBeUndefined();
+  });
+
+  const tapo1 = { id: 'light.saoirse_tapo_1', name: 'Tapo bulb 1' };
+  const tapo2 = { id: 'light.saoirse_tapo_2', name: 'Tapo bulb 2' };
+  const outlet1 = { id: 'switch.outlet_1', name: 'Bedroom outlet 1' };
+
+  it.each([
+    'Turn on the tap o bulb one.',
+    'Turn on Tap-oh light 1.',
+    'Turn on tap a bulb number one.',
+    'Turn on Tappo bulb #1.',
+    'Turn on Taco bulb one.',
+    'Turn on TP-Link Tapo, bulb No. 1.',
+    'Turn on Tapo—bulb one.',
+    'Turn on bulb one.',
+    'Turn on Tapo bulb won.',
+    'Turn on light won.',
+    'Turn light one on.',
+  ])('matches an anchored numbered-light alias for %j', async phrase => {
+    const exchange = vi.fn(async () => [{ id: tapo1.id, state: 'on' }]);
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, outlet1]) }, exchange)!;
+    const report = vi.fn();
+    const request = parseHomeRequest(phrase);
+    expect(request?.action).toBe('on');
+    await expect(home.speak(request!, signal, report)).resolves.toBe('Tapo bulb 1 is on.');
+    expect(exchange).toHaveBeenCalledOnce();
+    expect(exchange).toHaveBeenCalledWith({ action: 'on', id: tapo1.id }, signal);
+    expect(report.mock.calls).toEqual([['on confirmed via numbered light alias']]);
+  });
+
+  it('clarifies an ambiguous numbered light and prioritizes an exact name or brand', async () => {
+    const desk = { id: 'light.desk', name: 'Desk lamp 1' };
+    const exchange = vi.fn(async () => [{ id: tapo1.id, state: 'off' }]);
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, desk, outlet1]) }, exchange)!;
+    await expect(home.speak(parseHomeRequest('Turn off bulb one.')!, signal)).resolves.toMatch(/more than one approved light numbered 1/);
+    expect(exchange).not.toHaveBeenCalled();
+    await expect(home.speak(parseHomeRequest('Turn off tap o bulb one.')!, signal)).resolves.toBe('Tapo bulb 1 is off.');
+    expect(exchange).toHaveBeenCalledWith({ action: 'off', id: tapo1.id }, signal);
+
+    const labelled = { id: 'light.labeled', name: 'Light 1' };
+    exchange.mockResolvedValueOnce([{ id: labelled.id, state: 'off' }]);
+    const homeWithExactName = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, labelled]) }, exchange)!;
+    await expect(homeWithExactName.speak(parseHomeRequest('Turn off light 1.')!, signal)).resolves.toBe('Light 1 is off.');
+    expect(exchange).toHaveBeenLastCalledWith({ action: 'off', id: labelled.id }, signal);
+  });
+
+  it('never falls back to outlets, other brands, different numbers or compound commands', async () => {
+    const exchange = vi.fn();
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo2, outlet1]) }, exchange)!;
+    for (const phrase of ['Turn on light one.', 'Turn on Hue bulb two.', 'Turn on Tap o bulb one.']) {
+      await expect(home.speak(parseHomeRequest(phrase)!, signal)).resolves.toMatch(/couldn’t match/);
+    }
+    expect(parseHomeRequest('Turn on tap o bulb two and the desk outlet.')).toBeUndefined();
+    expect(exchange).not.toHaveBeenCalled();
   });
 
   it('recognizes a single selected outlet and leaves robot lighting alone', () => {
