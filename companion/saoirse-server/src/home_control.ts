@@ -13,23 +13,31 @@ const deviceNumbers: Record<string, string> = { one: '1', two: '2', three: '3', 
 
 function alias(value: string): string {
   return value.trim().toLowerCase().replace(/^(?:the|my)\s+/, '').replace(/\s+/g, ' ')
-    .replace(/\b(outlet|bulb) (?:number )?(one|two|three|four|[1-4])$/, (_, device: string, number: string) =>
+    .replace(/^tapo (?:light(?: bulb)?|bulb)[ -]+(?=(?:(?:number|no\.) |# ?)?(?:one|two|three|four|[1-4])$)/, 'tapo bulb ')
+    .replace(/\b(outlet|bulb) (?:(?:number|no\.) |# ?)?(one|two|three|four|[1-4])$/, (_, device: string, number: string) =>
       `${device} ${deviceNumbers[number] ?? number}`);
 }
 
 export function parseHomeRequest(text: string): HomeRequest | undefined {
-  const words = text.trim().replace(/^(?:(?:hi|hey)[,\s]+(?:stack[ -]?(?:chan|chen)|saoirse)[\s,.!?]+)?(?:please,?\s+)?/i, '')
-    .replace(/[.?!]+$/, '');
+  const words = text.trim()
+    .replace(/^(?:(?:okay|ok)[\s,.!?]+)?(?:(?:(?:hi|hey)[,\s]+)?(?:stack[ -]?(?:chan|chen)|saoirse)[\s,.!?]+)?/i, '')
+    .replace(/^(?:(?:okay|ok|please)[\s,.!?]+)?(?:(?:can|could|would) you\s+)?(?:please,?\s+)?/i, '')
+    .replace(/[.?!]+$/, '').replace(/,?\s+please$/i, '');
   if (/^(?:list|show me) (?:my |the )?smart home devices$/i.test(words)) return { action: 'list' };
   const prefix = /^smart home[, ]+(.+)$/i.exec(words);
   const command = prefix?.[1] ?? words;
   const dim = /^(?:dim|set)\s+(.+?)(?:\s+brightness)?\s+(?:to|at)\s+(\d{1,3})\s*(?:%|percent)$/i.exec(command);
-  const prefixAction = /^turn\s+(on|off)\s+(.+)$/i.exec(command);
-  const suffixAction = /^turn\s+(.+?)\s+(on|off)$/i.exec(command);
+  const prefixAction = /^(?:turn|switch)\s+(on|off)\s+(.+)$/i.exec(command);
+  const suffixAction = /^(?:turn|switch)\s+(.+?)\s+(on|off)$/i.exec(command);
   const change = prefixAction?.[1] ?? suffixAction?.[2];
   const state = /^(?:is|are)\s+(.+?)\s+(?:on|off)$/i.exec(command);
   const target = dim?.[1] ?? prefixAction?.[2] ?? suffixAction?.[1] ?? state?.[1];
-  if (!target || target.length > 80 || /\b(?:and|then|or|your|saoirse|stack[ -]?chan)\b/i.test(target)) return;
+  if (!target) {
+    const name = alias(command);
+    if (/^tapo bulb [1-4]$/.test(name)) return { action: 'status', name };
+    return;
+  }
+  if (target.length > 80 || /\b(?:and|then|or|your|saoirse|stack[ -]?chan)\b/i.test(target)) return;
   const name = alias(target);
   if (!prefix && !/\b(?:lights?|lamp|bulb|outlet|plug|switch)\b/i.test(name)) return;
   if (dim) return { name, action: 'brightness', brightnessPercent: Number(dim[2]) };
@@ -44,6 +52,12 @@ export type HomeCommand = HomeWrite | { action: 'read'; id: string } | { action:
 export type HomeExchange = (command: HomeCommand, signal: AbortSignal) => Promise<unknown>;
 type HomeReadback = Pick<HomeState, 'id' | 'state' | 'brightnessPercent'>;
 const entityId = /^(?:light|switch)\.[a-z0-9_]{1,80}$/;
+const lightGroup = /^(?:all (?:the )?)?lights$/;
+const LIGHT_GROUP_TIMEOUT_MS = 32_000;
+
+export function isLightGroupPowerRequest(request: HomeRequest): boolean {
+  return (request.action === 'on' || request.action === 'off') && lightGroup.test(request.name);
+}
 
 function targetState(command: HomeWrite): 'on' | 'off' {
   return command.action === 'off' || command.action === 'brightness' && command.brightnessPercent === 0 ? 'off' : 'on';
@@ -223,9 +237,10 @@ export class HomeControls {
 
   async speak(request: HomeRequest, signal: AbortSignal): Promise<string> {
     if (request.action === 'list') return `The approved devices are ${this.devices.map(device => device.name).join(', ')}.`;
-    const device = this.devices.find(candidate => alias(candidate.name) === request.name);
-    if (!device) return 'I couldn’t match that name to an approved smart-home device.';
     try {
+      if (lightGroup.test(request.name)) return await this.speakLights(request.action, signal);
+      const device = this.devices.find(candidate => alias(candidate.name) === request.name);
+      if (!device) return 'I couldn’t match that name to an approved smart-home device.';
       const [state] = await this.execute({ ...request, action: request.action === 'status' ? 'read' : request.action, id: device.id }, signal);
       if (state.state === 'unavailable') return `I couldn’t read ${device.name} just now.`;
       return request.action === 'brightness' && state.state === 'on'
@@ -233,5 +248,32 @@ export class HomeControls {
     } catch (error) {
       return error instanceof RequestError ? error.message : 'The smart-home request couldn’t be confirmed.';
     }
+  }
+
+  private async speakLights(action: Action | 'status', signal: AbortSignal): Promise<string> {
+    const lights = this.devices.filter(device => device.type === 'light');
+    if (!lights.length) return 'There are no approved lights to control.';
+    if (action === 'brightness') return 'Tell me which light you want to dim.';
+    if (action === 'status') {
+      const states = await this.execute({ action: 'list', ids: lights.map(light => light.id) }, signal);
+      return states.map(light => light.state === 'unavailable'
+        ? `I couldn’t read ${light.name}.` : `${light.name} is ${light.state}.`).join(' ');
+    }
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(LIGHT_GROUP_TIMEOUT_MS)]);
+    let confirmed = 0;
+    // The outbound bridge accepts one command at a time. Check each light before sending the next write.
+    for (const light of lights) {
+      if (deadline.aborted) break;
+      try {
+        await this.execute({ id: light.id, action }, deadline);
+        confirmed++;
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    if (lights.length === 1) return confirmed ? `${lights[0].name} is ${action}.` : `I couldn’t confirm ${lights[0].name} is ${action}.`;
+    if (confirmed === lights.length) return `All ${confirmed} approved lights are ${action}.`;
+    if (!confirmed) return `I couldn’t confirm any of the ${lights.length} approved lights are ${action}.`;
+    return `I confirmed ${confirmed} of the ${lights.length} approved lights ${confirmed === 1 ? 'is' : 'are'} ${action}.`;
   }
 }

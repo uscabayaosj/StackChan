@@ -20,7 +20,7 @@ import { asksAboutCalendar, CalendarConversation } from './calendar_conversation
 import type { CalendarChange, ICloudCalendar } from './icloud_calendar.js';
 import { makeLiveCard, type LiveCard, type LiveCardItem } from './live_cards.js';
 import { RequestError } from './companion.js';
-import { parseHomeRequest, type HomeRequest } from './home_control.js';
+import { isLightGroupPowerRequest, parseHomeRequest, type HomeRequest } from './home_control.js';
 import { parsePersonalRequest, resolvePersonalReminderChoice, type PersonalRequest, type ReminderTimeChoice } from './personal_request.js';
 import { parseRoomRequest, type RoomRuleInput } from './room_monitor.js';
 
@@ -434,7 +434,8 @@ export class Session {
         ? resolvePersonalReminderChoice(text, pendingReminder.choice, now)
         : undefined));
     const roomRequest = this.deps.setRoomRule && parseRoomRequest(text);
-    const homeRequest = this.deps.homeControl && parseHomeRequest(text);
+    const homeRequest = this.deps.homeControl && parseHomeRequest(assistantTask ?? text);
+    const lightGroupPower = homeRequest && isLightGroupPowerRequest(homeRequest);
     const privateUtility = !!(personalRequest || roomRequest || homeRequest);
     const calendarName = this.deps.config.iCloudCalendar?.name;
     const leaveRequest = parseLeaveRequest(assistantTask ?? text) ??
@@ -554,7 +555,7 @@ export class Session {
     let assistantDirectionsCard: LiveCard | undefined;
     try {
       if (privateUtility) {
-        replyRoute = 'Saoirse controls';
+        replyRoute = homeRequest ? lightGroupPower ? 'smart home light group' : 'smart home' : 'Saoirse controls';
         busReply = false;
         this.lastTransport = undefined;
         this.directionsQuestion = undefined;
@@ -562,8 +563,15 @@ export class Session {
         if (personalRequest?.action === 'clarify') {
           full = personalRequest.message;
         } else {
+          if (lightGroupPower) {
+            sendEmotion();
+            await speak('I’ll switch the approved lights.');
+            if (this.abortRequested || signal.aborted) return;
+          }
+          const stopKeepAlive = lightGroupPower ? keepSpeaking() : undefined;
           try {
-            full = await callWithDeadline('Saoirse controls', homeRequest ? 14000 : 9000, signal, async s => {
+            const deadline = lightGroupPower ? 36_000 : homeRequest ? 22_000 : 9_000;
+            full = await callWithDeadline(replyRoute, deadline, signal, async s => {
               if (personalRequest && this.deps.personalAction) return this.deps.personalAction(personalRequest, s);
               if (roomRequest && this.deps.setRoomRule) return this.deps.setRoomRule(roomRequest, s);
               if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);
@@ -572,9 +580,12 @@ export class Session {
           } catch (error) {
             if (signal.aborted) return;
             full = error instanceof RequestError ? error.message : 'I couldn’t confirm that request. Check the companion app before trying again.';
+          } finally {
+            stopKeepAlive?.();
           }
         }
         if (signal.aborted || this.abortRequested) return;
+        if (lightGroupPower) for (const line of acc.push(full)) await speak(line);
         await flushText();
         completed = !this.abortRequested;
         return;

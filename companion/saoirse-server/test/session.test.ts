@@ -67,6 +67,48 @@ it('routes paired companion utility turns directly and keeps saved note content 
   expect(history).toHaveLength(0);
 });
 
+describe('Private smart-home voice control', () => {
+  it('acknowledges an approved lights command, then speaks its verified result', async () => {
+    const env = makeEnv();
+    env.deps.transcribe = async () => 'Could you turn on the lights, please?';
+    const chat = vi.spyOn(env.deps, 'chat');
+    const archive = env.deps.archiveTurn = vi.fn();
+    const control = env.deps.homeControl = vi.fn<NonNullable<SessionDeps['homeControl']>>(async () => {
+      expect(env.sent).toContainEqual(expect.objectContaining({
+        state: 'sentence_start', text: 'I’ll switch the approved lights.',
+      }));
+      return 'All three lights are on.';
+    });
+    const session = new Session(env.socket, env.deps, 'smart-home-group');
+    await session.handleText(hello);
+    await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+    utter(session, env);
+    await session.drain();
+    expect(control).toHaveBeenCalledOnce();
+    expect(control).toHaveBeenCalledWith({ action: 'on', name: 'lights' }, expect.any(AbortSignal));
+    expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'All three lights are on.' }));
+    expect(env.logs.join(' ')).toContain('route smart home light group');
+    expect(env.logs.join(' ')).not.toContain('Could you turn on');
+    expect(chat).not.toHaveBeenCalled();
+    expect(archive).not.toHaveBeenCalled();
+  });
+
+  it('routes an explicit numbered Tapo request directly even with the assistant prefix', async () => {
+    const env = makeEnv();
+    env.deps.transcribe = async () => 'Work this out. Switch on Tapo light number one.';
+    const chat = vi.spyOn(env.deps, 'chat');
+    const control = env.deps.homeControl = vi.fn<NonNullable<SessionDeps['homeControl']>>(async () => 'Tapo bulb 1 is on.');
+    const session = new Session(env.socket, env.deps, 'smart-home-single');
+    await session.handleText(hello);
+    await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+    utter(session, env);
+    await session.drain();
+    expect(control).toHaveBeenCalledWith({ action: 'on', name: 'tapo bulb 1' }, expect.any(AbortSignal));
+    expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'Tapo bulb 1 is on.' }));
+    expect(chat).not.toHaveBeenCalled();
+  });
+});
+
 describe('Saved reminder clarification', () => {
   const reminder = 'Okay. Remind me today at 10:00 PM-- 10:00 AM to pick up the parcel';
 

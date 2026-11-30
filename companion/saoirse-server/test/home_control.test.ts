@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { HomeControls, parseHomeRequest } from '../src/home_control.js';
+import { HomeControls, isLightGroupPowerRequest, parseHomeRequest, type HomeCommand } from '../src/home_control.js';
 
 const devices = [
   { id: 'light.desk_bulb', name: 'Desk bulb', dimmable: true },
@@ -14,6 +14,20 @@ const config = {
 const signal = new AbortController().signal;
 
 describe('smart home controls', () => {
+  it.each([
+    'Turn on the Tapo bulb one.',
+    'Okay. Turn on Tapo bulb 1.',
+    'Hi, Stack Chan. Could you please turn on Tapo light number one?',
+    'Switch Tapo bulb #1 on, please.',
+  ])('recognizes the approved numbered Tapo bulb in %j', text => {
+    expect(parseHomeRequest(text)).toEqual({ action: 'on', name: 'tapo bulb 1' });
+  });
+
+  it('treats a bare numbered Tapo bulb name as a status request', () => {
+    expect(parseHomeRequest('Tapo bulb one?')).toEqual({ action: 'status', name: 'tapo bulb 1' });
+    expect(parseHomeRequest('Switch on your lights, please.')).toBeUndefined();
+  });
+
   it('recognizes a single selected outlet and leaves robot lighting alone', () => {
     expect(parseHomeRequest('Hi, Stack Chan. Turn my desk outlet on.')).toEqual({ name: 'desk outlet', action: 'on' });
     expect(parseHomeRequest('Turn off the reading outlet.')).toEqual({ name: 'reading outlet', action: 'off' });
@@ -96,5 +110,68 @@ describe('smart home controls', () => {
     expect(HomeControls.fromEnvironment({ ...config, SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([
       devices[0], { id: 'switch.outlet_2', name: 'My desk bulb' },
     ]) })).toBeUndefined();
+  });
+
+  const groupEnv = { SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([
+    ...devices, { id: 'light.reading_lamp', name: 'Reading lamp' },
+  ]) };
+
+  it.each([
+    { spoken: 'Turn on the lights.', power: 'on' },
+    { spoken: 'Turn all the lights off.', power: 'off' },
+  ])('dispatches $spoken only to approved lights in bridge order', async ({ spoken, power }) => {
+    const order: string[] = [];
+    const exchange = vi.fn(async (command: HomeCommand) => {
+      if (command.action === 'list') throw new Error('Unexpected list');
+      order.push(`start ${command.id}`);
+      await Promise.resolve();
+      order.push(`done ${command.id}`);
+      return [{ id: command.id, state: power }];
+    });
+    const home = HomeControls.fromExchange(groupEnv, exchange)!;
+    const request = parseHomeRequest(spoken)!;
+    expect(isLightGroupPowerRequest(request)).toBe(true);
+    await expect(home.speak(request, signal)).resolves.toBe(`All 2 approved lights are ${power}.`);
+    expect(exchange.mock.calls.map(([command]) => command)).toEqual([
+      { action: power, id: 'light.desk_bulb' }, { action: power, id: 'light.reading_lamp' },
+    ]);
+    expect(order).toEqual([
+      'start light.desk_bulb', 'done light.desk_bulb', 'start light.reading_lamp', 'done light.reading_lamp',
+    ]);
+  });
+
+  it('reports only confirmed group changes without retrying an unconfirmed write', async () => {
+    const exchange = vi.fn()
+      .mockResolvedValueOnce([{ id: 'light.desk_bulb', state: 'unavailable' }])
+      .mockResolvedValueOnce([{ id: 'light.reading_lamp', state: 'on' }]);
+    const home = HomeControls.fromExchange(groupEnv, exchange)!;
+    await expect(home.speak({ action: 'on', name: 'lights' }, signal)).resolves.toBe('I confirmed 1 of the 2 approved lights is on.');
+    expect(exchange.mock.calls.map(([command]) => command)).toEqual([
+      { action: 'on', id: 'light.desk_bulb' }, { action: 'on', id: 'light.reading_lamp' },
+    ]);
+  });
+
+  it('leaves unattempted lights alone after the caller aborts', async () => {
+    const controller = new AbortController();
+    const exchange = vi.fn(async () => {
+      controller.abort();
+      return [{ id: 'light.desk_bulb', state: 'on' }];
+    });
+    const home = HomeControls.fromExchange(groupEnv, exchange)!;
+    await home.speak({ action: 'on', name: 'lights' }, controller.signal);
+    expect(exchange).toHaveBeenCalledOnce();
+  });
+
+  it('reads a light group in one list call and asks for an individual light to dim', async () => {
+    const exchange = vi.fn(async () => [
+      { id: 'light.desk_bulb', state: 'on' }, { id: 'light.reading_lamp', state: 'unavailable' },
+    ]);
+    const home = HomeControls.fromExchange(groupEnv, exchange)!;
+    await expect(home.speak({ action: 'status', name: 'all lights' }, signal))
+      .resolves.toBe('Desk bulb is on. I couldn’t read Reading lamp.');
+    await expect(home.speak({ action: 'brightness', name: 'lights', brightnessPercent: 30 }, signal))
+      .resolves.toBe('Tell me which light you want to dim.');
+    expect(exchange).toHaveBeenCalledOnce();
+    expect(exchange).toHaveBeenCalledWith({ action: 'list', ids: ['light.desk_bulb', 'light.reading_lamp'] }, signal);
   });
 });
