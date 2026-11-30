@@ -131,9 +131,9 @@ describe('smart home controls', () => {
 
   it('asks for a full name and sends no writes when a later numbered target is ambiguous', async () => {
     const exchange = vi.fn();
-    const desk = { id: 'light.desk', name: 'Desk lamp 2' };
+    const desk = { id: 'light.desk', name: 'Light 2' };
     const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, desk]) }, exchange)!;
-    await expect(home.speak(parseHomeRequest('Turn off bulbs one and two.')!, signal)).resolves.toMatch(/more than one approved light numbered 2/);
+    await expect(home.speak(parseHomeRequest('Turn off lights 1 and 2.')!, signal)).resolves.toMatch(/more than one approved light numbered 2/);
     expect(exchange).not.toHaveBeenCalled();
   });
 

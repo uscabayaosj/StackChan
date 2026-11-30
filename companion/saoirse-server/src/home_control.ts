@@ -326,10 +326,10 @@ export class HomeControls {
     }
   }
 
-  private matchName(name: string, lightOnly = false): DeviceMatch | undefined {
-    const exact = this.devices.find(candidate => (!lightOnly || candidate.type === 'light') && alias(candidate.name) === name);
-    if (exact) return { device: exact, source: 'device name' };
+  private matchName(name: string, namedGroup = false): DeviceMatch | undefined {
     const lookup = numberedLightAlias(name);
+    const exact = this.devices.find(candidate => (!namedGroup || !lookup || candidate.type === 'light') && alias(candidate.name) === name);
+    if (exact && (!namedGroup || !lookup || lookup.tapo)) return { device: exact, source: 'device name' };
     if (!lookup) return;
     const matches = this.devices.filter(candidate => matchesLightAlias(candidate, lookup));
     if (matches.length > 1) return { ambiguousNumber: lookup.number };
@@ -338,9 +338,10 @@ export class HomeControls {
 
   private async speakNamedGroup(names: string[], action: Power, signal: AbortSignal,
     report?: (outcome: string) => void): Promise<string> {
+    if (names.length < 2 || names.length > 16) return 'Give me between two and sixteen approved device names.';
     const selected = new Map<string, HomeDevice>();
     for (const name of names) {
-      const target = this.matchName(name, Boolean(numberedLightAlias(name)));
+      const target = this.matchName(name, true);
       if (!target) {
         report?.('named group had an unapproved target');
         return 'I couldn’t match one of those names. Say the full names of the approved devices.';
@@ -351,9 +352,10 @@ export class HomeControls {
       }
       selected.set(target.device.id, target.device);
     }
-    const confirmed = await this.setPower([...selected.values()], action, signal);
+    const devices = [...selected.values()];
+    const confirmed = await this.setPower(devices, action, signal);
     const succeeded = confirmed.map(device => device.name);
-    const unconfirmed = [...selected.values()].filter(device => !confirmed.includes(device)).map(device => device.name);
+    const unconfirmed = devices.filter(device => !confirmed.includes(device)).map(device => device.name);
     report?.(`named group ${action} confirmed ${succeeded.length} of ${selected.size}`);
     const success = succeeded.length ? `${spokenNames.format(succeeded)} ${succeeded.length === 1 ? 'is' : 'are'} ${action}.` : '';
     const failure = unconfirmed.length ? `I couldn’t confirm ${spokenNames.format(unconfirmed)}.` : '';
@@ -381,7 +383,7 @@ export class HomeControls {
   private async setPower(devices: HomeDevice[], action: Power, signal: AbortSignal): Promise<HomeDevice[]> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(LIGHT_GROUP_TIMEOUT_MS)]);
     const confirmed: HomeDevice[] = [];
-    // The outbound bridge accepts one command at a time. Check each light before sending the next write.
+    // The outbound bridge accepts one command at a time. Check each device before sending the next write.
     for (const device of devices) {
       if (deadline.aborted) break;
       try {
