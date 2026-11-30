@@ -20,11 +20,17 @@ export type SchedulePersonalReminder = (tick: PersonalReminderTick, delaySeconds
 export type PersonalNote = { id: string; text: string; createdAt: number; updatedAt: number };
 export type PersonalReminderStatus = 'scheduled' | 'reminded' | 'completed' | 'cancelled' | 'failed';
 export type PersonalReminder = { id: string; text: string; dueAt: number; createdAt: number; status: PersonalReminderStatus };
+export type FollowUp = {
+  id: string; text: string; dueAt: number; createdAt: number;
+  status: 'pending' | 'overdue' | 'completed'; completedAt?: number;
+};
 export type PersonalItems = { notes: PersonalNote[]; reminders: PersonalReminder[] };
 export type PersonalItem = PersonalNote | PersonalReminder;
 type StoredReminder = Omit<PersonalReminder, 'status'> & {
   state: PersonalReminderStatus | 'sending';
   claimedAt: number | null;
+  followUp?: boolean;
+  completedAt?: number | null;
 };
 
 export function readPersonalReminderTick(value: unknown): PersonalReminderTick | undefined {
@@ -55,6 +61,12 @@ function reminderView(row: StoredReminder, now: number): PersonalReminder {
   return { id, text, dueAt, createdAt, status };
 }
 
+function followUpView(row: Pick<StoredReminder, 'id' | 'text' | 'dueAt' | 'createdAt' | 'state' | 'completedAt'>, now: number): FollowUp {
+  const { id, text, dueAt, createdAt, state, completedAt } = row;
+  const status = state === 'completed' ? 'completed' : dueAt <= now ? 'overdue' : 'pending';
+  return { id, text, dueAt, createdAt, status, ...(completedAt == null ? {} : { completedAt }) };
+}
+
 function delayFor(dueAt: number, now: number): number {
   return Math.min(MAX_DELAY_SECONDS, Math.max(0, Math.ceil((dueAt - now) / 1000)));
 }
@@ -71,7 +83,8 @@ export class PersonalTasks {
 
   private async reminder(id: string): Promise<StoredReminder | undefined> {
     const [row] = await this.sql`SELECT id, text, due_at::float8 AS "dueAt", created_at::float8 AS "createdAt",
-      state, claimed_at::float8 AS "claimedAt" FROM companion_reminders WHERE owner = ${this.owner} AND id = ${id}`;
+      state, claimed_at::float8 AS "claimedAt", follow_up AS "followUp", completed_at::float8 AS "completedAt"
+      FROM companion_reminders WHERE owner = ${this.owner} AND id = ${id}`;
     return row as StoredReminder | undefined;
   }
 
@@ -92,9 +105,63 @@ export class PersonalTasks {
     return this.sql`SELECT pg_advisory_xact_lock(hashtextextended(${'saoirse-personal:' + this.owner}, 0))`;
   }
 
-  async create(input: Record<string, unknown>, signal?: AbortSignal): Promise<PersonalItem> {
+  async listFollowUps(): Promise<FollowUp[]> {
+    const rows = await this.sql`SELECT id, text, due_at::float8 AS "dueAt", created_at::float8 AS "createdAt",
+        state, completed_at::float8 AS "completedAt"
+      FROM companion_reminders WHERE owner = ${this.owner} AND follow_up AND state <> 'cancelled'
+      ORDER BY (state = 'completed'), due_at, id LIMIT ${MAX_REMINDERS}`;
+    const now = Date.now();
+    return rows.map(row => followUpView(row as StoredReminder, now));
+  }
+
+  async completeFollowUp(rawId: unknown): Promise<FollowUp> {
+    const id = itemId(rawId);
+    const now = Date.now();
+    const [updated] = await this.sql`UPDATE companion_reminders
+      SET state = 'completed', completed_at = coalesce(completed_at, ${now})
+      WHERE owner = ${this.owner} AND id = ${id} AND follow_up AND state <> 'cancelled'
+        AND (state <> 'sending' OR claimed_at <= ${now - DELIVERY_TIMEOUT_MS})
+      RETURNING id, text, due_at::float8 AS "dueAt", created_at::float8 AS "createdAt",
+        state, completed_at::float8 AS "completedAt"`;
+    if (updated) return followUpView(updated as StoredReminder, now);
+    const existing = await this.reminder(id);
+    if (existing?.followUp && existing.state === 'sending') {
+      throw new RequestError(409, 'The reminder is being sent. Try completing the follow-up again in a moment.');
+    }
+    throw new RequestError(404, 'That follow-up is no longer available.');
+  }
+
+  async completeFollowUpByName(name: string): Promise<FollowUp> {
+    const title = itemText(name).toLowerCase().replace(/[.!?]+$/, '').replace(/\s+/g, ' ').trimEnd();
+    if (!title) throw new RequestError(400, 'Say the full name of the follow-up you finished.');
+    const now = Date.now();
+    const [row] = await this.sql`WITH matches AS MATERIALIZED (
+      SELECT id FROM companion_reminders WHERE owner = ${this.owner} AND follow_up
+        AND state NOT IN ('completed', 'cancelled')
+        AND rtrim(regexp_replace(rtrim(lower(text), '.!?'), '[[:space:]]+', ' ', 'g')) = ${title}
+      LIMIT 2
+    ), changed AS (
+      UPDATE companion_reminders SET state = 'completed', completed_at = ${now}
+      WHERE owner = ${this.owner} AND follow_up AND id IN (SELECT id FROM matches)
+        AND (SELECT count(*) FROM matches) = 1 AND state NOT IN ('completed', 'cancelled')
+        AND (state <> 'sending' OR claimed_at <= ${now - DELIVERY_TIMEOUT_MS})
+      RETURNING id, text, due_at::float8 AS "dueAt", created_at::float8 AS "createdAt",
+        state, completed_at::float8 AS "completedAt"
+    )
+    SELECT changed.*, match_count AS "matchCount"
+    FROM (SELECT count(*)::integer AS match_count FROM matches) AS summary LEFT JOIN changed ON true`;
+    if (row?.id) return followUpView(row as StoredReminder, now);
+    if (row?.matchCount === 2) throw new RequestError(409, 'More than one open follow-up has that name. Choose the right one in the companion app.');
+    if (row?.matchCount === 1) throw new RequestError(409, 'That follow-up is being updated. Check the companion app and try again.');
+    throw new RequestError(404, 'I couldn’t match that name to an open follow-up.');
+  }
+
+  async create(input: Record<string, unknown> & { kind: 'follow-up' }, signal?: AbortSignal): Promise<FollowUp>;
+  async create(input: Record<string, unknown>, signal?: AbortSignal): Promise<PersonalItem | FollowUp>;
+  async create(input: Record<string, unknown>, signal?: AbortSignal): Promise<PersonalItem | FollowUp> {
     const { kind } = input;
-    if (kind !== 'note' && kind !== 'reminder') throw new RequestError(400, 'Choose a note or a reminder.');
+    if (kind !== 'note' && kind !== 'reminder' && kind !== 'follow-up') throw new RequestError(400, 'Choose a note, a reminder or a follow-up.');
+    const isFollowUp = kind === 'follow-up';
     const text = itemText(input.text);
     const sql = this.sql;
     const id = randomUUID();
@@ -123,14 +190,14 @@ export class PersonalTasks {
     if (recent?.dueAt === dueAt && createdAt - recent.createdAt < REMINDER_RETRY_MS) {
       const existing = await this.reminder(recent.id);
       signal?.throwIfAborted();
-      if (existing?.state === 'scheduled' && existing.text === text && existing.dueAt === dueAt) {
-        return reminderView(existing, createdAt);
+      if (existing?.state === 'scheduled' && !!existing.followUp === isFollowUp && existing.text === text && existing.dueAt === dueAt) {
+        return isFollowUp ? followUpView(existing, createdAt) : reminderView(existing, createdAt);
       }
     }
     const [, rows] = await sql.transaction([
       this.itemLimitLock(),
-      sql`INSERT INTO companion_reminders (owner, id, text, created_at, due_at, state)
-        SELECT ${this.owner}, ${id}, ${text}, ${createdAt}, ${dueAt}, 'scheduled'
+      sql`INSERT INTO companion_reminders (owner, id, text, created_at, due_at, state, follow_up)
+        SELECT ${this.owner}, ${id}, ${text}, ${createdAt}, ${dueAt}, 'scheduled', ${isFollowUp}
         WHERE (SELECT count(*) FROM companion_reminders WHERE owner = ${this.owner}) < ${MAX_REMINDERS}
         RETURNING id`,
     ]);
@@ -148,6 +215,7 @@ export class PersonalTasks {
     }
     // A barge-in can stop the confirmation audio after the queue accepted the reminder.
     this.recentReminder = { id, dueAt, createdAt };
+    if (isFollowUp) return followUpView({ id, text, dueAt, createdAt, state: 'scheduled' }, createdAt);
     return { id, text, dueAt, createdAt, status: 'scheduled' };
   }
 
@@ -165,7 +233,8 @@ export class PersonalTasks {
     if (Object.hasOwn(input, 'text') || (input.status !== 'completed' && input.status !== 'cancelled')) {
       throw new RequestError(400, 'Choose what to change about that note or reminder.');
     }
-    const [reminder] = await sql`UPDATE companion_reminders SET state = ${input.status}
+    const [reminder] = await sql`UPDATE companion_reminders SET state = ${input.status},
+      completed_at = CASE WHEN follow_up AND ${input.status} = 'completed' THEN coalesce(completed_at, ${now}) ELSE completed_at END
       WHERE owner = ${this.owner} AND id = ${id}
       AND (state <> 'sending' OR claimed_at <= ${now - DELIVERY_TIMEOUT_MS})
       AND (state NOT IN ('completed','cancelled') OR state = ${input.status})

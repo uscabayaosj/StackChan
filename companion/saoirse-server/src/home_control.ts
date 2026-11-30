@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { RequestError } from './companion.js';
+import type { HomeActivityOutcome } from './home_activity.js';
 
 type HomeDevice = { id: string; name: string; type: 'light' | 'switch'; dimmable: boolean };
 type DeviceMatch = { device: HomeDevice; source: 'device name' | 'numbered light alias' } | { ambiguousNumber: string };
@@ -9,8 +10,9 @@ export type HomeState = Omit<HomeDevice, 'dimmable'> & {
 };
 type Power = 'on' | 'off';
 type Action = Power | 'brightness';
+export type HomeDeviceAction = { name: string; action: Action; brightnessPercent?: number };
 export type HomeRequest = { action: Action | 'status'; name: string; brightnessPercent?: number } |
-  { action: Power; names: string[] } | { action: 'list' };
+  { action: Power; names: string[] } | { action: 'mixed'; actions: HomeDeviceAction[] } | { action: 'list' };
 
 const deviceNumbers: Record<string, string> = { one: '1', two: '2', three: '3', four: '4' };
 
@@ -73,6 +75,28 @@ function powerTargets(target: string, explicitSmartHome: boolean): string[] | un
   if (explicitSmartHome || names.some(name => homeDeviceWord.test(name))) return names;
 }
 
+function powerClause(clause: string): { action: Power; target: string } | undefined {
+  const first = /^(?:turn|switch)\s+(on|off)\s+(.+)$/i.exec(clause);
+  if (first) return { action: first[1].toLowerCase() as Power, target: first[2] };
+  const last = /^(?:turn|switch)\s+(.+?)\s+(on|off)$/i.exec(clause);
+  if (last) return { action: last[2].toLowerCase() as Power, target: last[1] };
+}
+
+function mixedPower(command: string, explicitSmartHome: boolean): HomeDeviceAction[] | undefined {
+  if (command.length > 300) return;
+  const parts = command.split(/\s*,?\s+(?:and(?:\s+then)?|then)\s+/i);
+  if (parts.length < 2 || parts.length > 8) return;
+  const actions: HomeDeviceAction[] = [];
+  for (const clause of parts) {
+    const power = powerClause(clause);
+    if (!power || power.target.length > 80 || /\b(?:and|then|or|your|saoirse|stack[ -]?chan)\b/i.test(power.target)) return;
+    const name = alias(power.target);
+    if (!name || bareDeviceWord.test(name) || additionalCommand.test(name)) return;
+    actions.push({ name, action: power.action });
+  }
+  if (explicitSmartHome || actions.some(action => homeDeviceWord.test(action.name))) return actions;
+}
+
 export function parseHomeRequest(text: string): HomeRequest | undefined {
   const words = text.trim()
     .replace(/^(?:(?:okay|ok)[\s,.!?]+)?(?:(?:(?:hi|hey)[,\s]+)?(?:stack[ -]?(?:chan|chen)|saoirse)[\s,.!?]+)?/i, '')
@@ -81,12 +105,13 @@ export function parseHomeRequest(text: string): HomeRequest | undefined {
   if (/^(?:list|show me) (?:my |the )?smart home devices$/i.test(words)) return { action: 'list' };
   const prefix = /^smart home[, ]+(.+)$/i.exec(words);
   const command = prefix?.[1] ?? words;
+  const mixed = mixedPower(command, Boolean(prefix));
+  if (mixed) return { action: 'mixed', actions: mixed };
   const dim = /^(?:dim|set)\s+(.+?)(?:\s+brightness)?\s+(?:to|at)\s+(\d{1,3})\s*(?:%|percent)$/i.exec(command);
-  const prefixAction = /^(?:turn|switch)\s+(on|off)\s+(.+)$/i.exec(command);
-  const suffixAction = /^(?:turn|switch)\s+(.+?)\s+(on|off)$/i.exec(command);
-  const change = prefixAction?.[1] ?? suffixAction?.[2];
+  const power = powerClause(command);
+  const change = power?.action;
   const state = /^(?:is|are)\s+(.+?)\s+(?:on|off)$/i.exec(command);
-  const target = dim?.[1] ?? prefixAction?.[2] ?? suffixAction?.[1] ?? state?.[1];
+  const target = dim?.[1] ?? power?.target ?? state?.[1];
   if (!target) {
     const name = alias(command);
     if (numberedLightAlias(name)) return { action: 'status', name };
@@ -95,19 +120,20 @@ export function parseHomeRequest(text: string): HomeRequest | undefined {
   if (/\b(?:then|or|your|saoirse|stack[ -]?chan)\b/i.test(target)) return;
   if (change && target.length <= 256 && /\band\b/i.test(target)) {
     const names = powerTargets(target, Boolean(prefix));
-    if (names) return { action: change.toLowerCase() as Power, names };
+    if (names) return { action: change, names };
   }
   if (target.length > 80 || /\band\b/i.test(target)) return;
   const name = alias(target);
   if (!prefix && !homeDeviceWord.test(name)) return;
   if (dim) return { name, action: 'brightness', brightnessPercent: Number(dim[2]) };
-  if (change) return { name, action: change.toLowerCase() as Power };
+  if (change) return { name, action: change };
   return { name, action: 'status' };
 }
 
 type HomeWrite =
   | { action: 'on' | 'off'; id: string }
   | { action: 'brightness'; id: string; brightnessPercent: number };
+export type HomePreparedAction = HomeWrite & { name: string };
 export type HomeCommand = HomeWrite | { action: 'read'; id: string } | { action: 'list'; ids: string[] };
 export type HomeExchange = (command: HomeCommand, signal: AbortSignal) => Promise<unknown>;
 type HomeReadback = Pick<HomeState, 'id' | 'state' | 'brightnessPercent'>;
@@ -117,7 +143,8 @@ const LIGHT_GROUP_TIMEOUT_MS = 32_000;
 const spokenNames = new Intl.ListFormat('en-GB');
 
 export function isGroupPowerRequest(request: HomeRequest): boolean {
-  return (request.action === 'on' || request.action === 'off') && ('names' in request || lightGroup.test(request.name));
+  return request.action === 'mixed' ||
+    (request.action === 'on' || request.action === 'off') && ('names' in request || lightGroup.test(request.name));
 }
 
 function targetState(command: HomeWrite): 'on' | 'off' {
@@ -222,6 +249,10 @@ function validPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100;
 }
 
+function outcomeFor(device: HomePreparedAction, status: HomeActivityOutcome['status']): HomeActivityOutcome {
+  return { kind: 'device', target: device.name, action: device.action, status };
+}
+
 export class HomeControls {
   private constructor(private readonly devices: HomeDevice[], private readonly exchange: HomeExchange) {}
 
@@ -296,11 +327,36 @@ export class HomeControls {
     return (await this.execute(input, signal))[0];
   }
 
-  async speak(request: HomeRequest, signal: AbortSignal, report?: (outcome: string) => void): Promise<string> {
+  prepareDeviceAction(step: HomeDeviceAction, voice = false): HomePreparedAction {
+    const name = alias(step.name);
+    const exact = this.devices.find(candidate => alias(candidate.name) === name);
+    const target = voice ? this.matchName(name, true) : exact && { device: exact };
+    if (!target) throw new RequestError(404, 'I couldn’t match one of those names. Choose an approved device.');
+    if ('ambiguousNumber' in target) {
+      throw new RequestError(409, `I found more than one approved light numbered ${target.ambiguousNumber}. Say its full name.`);
+    }
+    const device = target.device;
+    if (step.action === 'brightness') {
+      if (!device.dimmable || !validPercent(step.brightnessPercent)) {
+        throw new RequestError(400, 'Choose a brightness between zero and 100 for an approved dimmable light.');
+      }
+      return { id: device.id, name: device.name, action: step.action, brightnessPercent: step.brightnessPercent };
+    }
+    return { id: device.id, name: device.name, action: step.action };
+  }
+
+  runDeviceAction(device: HomePreparedAction, signal: AbortSignal): Promise<HomeState> {
+    return this.apply(device, signal);
+  }
+
+  async speak(request: HomeRequest, signal: AbortSignal, report?: (outcome: string) => void,
+    record?: (outcomes: HomeActivityOutcome[]) => void): Promise<string> {
     if (request.action === 'list') return `The approved devices are ${this.devices.map(device => device.name).join(', ')}.`;
+    let outcome: HomeActivityOutcome | undefined;
     try {
-      if ('names' in request) return await this.speakNamedGroup(request.names, request.action, signal, report);
-      if (lightGroup.test(request.name)) return await this.speakLights(request.action, signal, report);
+      if (request.action === 'mixed') return await this.speakMixed(request.actions, signal, report, record);
+      if ('names' in request) return await this.speakNamedGroup(request.names, request.action, signal, report, record);
+      if (lightGroup.test(request.name)) return await this.speakLights(request.action, signal, report, record);
       const target = this.matchName(request.name);
       if (!target) {
         report?.('no approved device matched');
@@ -311,11 +367,13 @@ export class HomeControls {
         return `I found more than one approved light numbered ${target.ambiguousNumber}. Say the full name of the one you want.`;
       }
       const { device, source } = target;
+      if (request.action !== 'status') outcome = { kind: 'device', target: device.name, action: request.action, status: 'unconfirmed' };
       const [state] = await this.execute({ ...request, action: request.action === 'status' ? 'read' : request.action, id: device.id }, signal);
       if (state.state === 'unavailable') {
         report?.('device state unavailable');
         return `I couldn’t read ${device.name} just now.`;
       }
+      if (outcome) outcome.status = 'confirmed';
       report?.(`${request.action} confirmed via ${source}`);
       return request.action === 'brightness' && state.state === 'on'
         ? `${device.name} is set to ${state.brightnessPercent} percent.` : `${device.name} is ${state.state}.`;
@@ -323,6 +381,8 @@ export class HomeControls {
       report?.(signal.aborted ? 'request interrupted' : error instanceof RequestError
         ? `request failed with code ${error.status}` : 'request could not be confirmed');
       return error instanceof RequestError ? error.message : 'The smart-home request couldn’t be confirmed.';
+    } finally {
+      if (outcome) record?.([outcome]);
     }
   }
 
@@ -337,7 +397,7 @@ export class HomeControls {
   }
 
   private async speakNamedGroup(names: string[], action: Power, signal: AbortSignal,
-    report?: (outcome: string) => void): Promise<string> {
+    report?: (outcome: string) => void, record?: (outcomes: HomeActivityOutcome[]) => void): Promise<string> {
     if (names.length < 2 || names.length > 16) return 'Give me between two and sixteen approved device names.';
     const selected = new Map<string, HomeDevice>();
     for (const name of names) {
@@ -352,18 +412,41 @@ export class HomeControls {
       }
       selected.set(target.device.id, target.device);
     }
-    const devices = [...selected.values()];
-    const confirmed = await this.setPower(devices, action, signal);
-    const succeeded = confirmed.map(device => device.name);
-    const unconfirmed = devices.filter(device => !confirmed.includes(device)).map(device => device.name);
+    const outcomes = await this.runGroup([...selected.values()].map(({ id, name }) => ({ id, name, action })), signal);
+    record?.(outcomes);
+    const succeeded = outcomes.filter(result => result.status === 'confirmed').map(result => result.target);
+    const unconfirmed = outcomes.filter(result => result.status !== 'confirmed').map(result => result.target);
     report?.(`named group ${action} confirmed ${succeeded.length} of ${selected.size}`);
     const success = succeeded.length ? `${spokenNames.format(succeeded)} ${succeeded.length === 1 ? 'is' : 'are'} ${action}.` : '';
     const failure = unconfirmed.length ? `I couldn’t confirm ${spokenNames.format(unconfirmed)}.` : '';
     return [success, failure].filter(Boolean).join(' ');
   }
 
+  private async speakMixed(steps: HomeDeviceAction[], signal: AbortSignal, report?: (outcome: string) => void,
+    record?: (outcomes: HomeActivityOutcome[]) => void): Promise<string> {
+    if (steps.length < 2 || steps.length > 8) return 'Name the devices and actions for between two and eight steps.';
+    const selected = new Map<string, HomePreparedAction>();
+    for (const step of steps) {
+      const device = this.prepareDeviceAction(step, true);
+      const previous = selected.get(device.id);
+      if (previous && (previous.action !== device.action ||
+          previous.action === 'brightness' && device.action === 'brightness' && previous.brightnessPercent !== device.brightnessPercent)) {
+        report?.('mixed group contained conflicting actions');
+        return `I heard conflicting actions for ${device.name}. Choose one action for each device.`;
+      }
+      selected.set(device.id, device);
+    }
+    const outcomes = await this.runGroup([...selected.values()], signal);
+    record?.(outcomes);
+    const confirmed = outcomes.filter(outcome => outcome.status === 'confirmed');
+    report?.(`mixed group confirmed ${confirmed.length} of ${outcomes.length}`);
+    return outcomes.map(outcome => outcome.status === 'confirmed'
+      ? outcome.action === 'brightness' ? `${outcome.target} brightness is set.` : `${outcome.target} is ${outcome.action}.`
+      : `I couldn’t confirm ${outcome.target}.`).join(' ');
+  }
+
   private async speakLights(action: Action | 'status', signal: AbortSignal,
-    report?: (outcome: string) => void): Promise<string> {
+    report?: (outcome: string) => void, record?: (outcomes: HomeActivityOutcome[]) => void): Promise<string> {
     const lights = this.devices.filter(device => device.type === 'light');
     if (!lights.length) return 'There are no approved lights to control.';
     if (action === 'brightness') return 'Tell me which light you want to dim.';
@@ -372,7 +455,9 @@ export class HomeControls {
       return states.map(light => light.state === 'unavailable'
         ? `I couldn’t read ${light.name}.` : `${light.name} is ${light.state}.`).join(' ');
     }
-    const confirmed = (await this.setPower(lights, action, signal)).length;
+    const outcomes = await this.runGroup(lights.map(({ id, name }) => ({ id, name, action })), signal);
+    record?.(outcomes);
+    const confirmed = outcomes.filter(outcome => outcome.status === 'confirmed').length;
     report?.(`light group ${action} confirmed ${confirmed} of ${lights.length}`);
     if (lights.length === 1) return confirmed ? `${lights[0].name} is ${action}.` : `I couldn’t confirm ${lights[0].name} is ${action}.`;
     if (confirmed === lights.length) return `All ${confirmed} approved lights are ${action}.`;
@@ -380,19 +465,22 @@ export class HomeControls {
     return `I confirmed ${confirmed} of the ${lights.length} approved lights ${confirmed === 1 ? 'is' : 'are'} ${action}.`;
   }
 
-  private async setPower(devices: HomeDevice[], action: Power, signal: AbortSignal): Promise<HomeDevice[]> {
+  private async runGroup(devices: HomePreparedAction[], signal: AbortSignal): Promise<HomeActivityOutcome[]> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(LIGHT_GROUP_TIMEOUT_MS)]);
-    const confirmed: HomeDevice[] = [];
+    const outcomes: HomeActivityOutcome[] = [];
     // The outbound bridge accepts one command at a time. Check each device before sending the next write.
     for (const device of devices) {
-      if (deadline.aborted) break;
-      try {
-        await this.execute({ id: device.id, action }, deadline);
-        confirmed.push(device);
-      } catch {
-        signal.throwIfAborted();
+      const outcome = outcomeFor(device, 'skipped');
+      if (!deadline.aborted) {
+        try {
+          await this.runDeviceAction(device, deadline);
+          outcome.status = 'confirmed';
+        } catch {
+          outcome.status = 'unconfirmed';
+        }
       }
+      outcomes.push(outcome);
     }
-    return confirmed;
+    return outcomes;
   }
 }

@@ -13,6 +13,13 @@ import { ICloudCalendar } from './icloud_calendar.js';
 import { ICloudDav } from './icloud_dav.js';
 import { HomeControls, type HomeRequest } from './home_control.js';
 import { HomeBridge } from './home_bridge.js';
+import { HomeRoutines, routineReminderRequest, runRoutine, type HomeRoutine } from './home_routines.js';
+import { HomeActivity, type HomeActivityInput, type HomeActivityOutcome } from './home_activity.js';
+import { AssistantFeatures, makeMorningBrief, readBriefOrigin, speakMorningBrief, type AssistantFeatureRequest } from './assistant_features.js';
+import { RoomHistory } from './room_history.js';
+import { transportTool, type LiveCard } from './live_cards.js';
+import { directionsTool } from './directions_tool.js';
+import { ELMS_ROAD } from './transport_request.js';
 import { formatPersonalDueAt, type PersonalRequest } from './personal_request.js';
 import { PersonalTasks, type PersonalReminderTick, type SchedulePersonalReminder } from './personal_tasks.js';
 import { readRoomSample, RoomMonitor, type RoomRuleInput } from './room_monitor.js';
@@ -66,6 +73,10 @@ export class CloudCompanion implements CompanionService {
   private readonly rooms: RoomMonitor;
   private readonly homeBridge?: HomeBridge;
   private readonly home?: HomeControls;
+  private readonly routines: HomeRoutines;
+  private readonly activity: HomeActivity;
+  private readonly assistantFeatures: AssistantFeatures;
+  private readonly roomHistory: RoomHistory;
   readonly robotURL: string;
 
   constructor(
@@ -89,6 +100,10 @@ export class CloudCompanion implements CompanionService {
       this.homeBridge = HomeBridge.fromEnvironment(this.sql, process.env, cache);
     }
     this.home = this.homeBridge?.controls ?? HomeControls.fromEnvironment();
+    this.routines = new HomeRoutines(this.sql, this.deviceId);
+    this.activity = new HomeActivity(this.sql, this.deviceId);
+    this.assistantFeatures = new AssistantFeatures(this.sql, this.deviceId);
+    this.roomHistory = new RoomHistory(this.sql);
     const push = this.push;
     this.watches = new BusWatches(this.sql, jobs?.busWatch, async watch =>
       push ? this.notify(registration => push.sendBusWatch(registration, watch)) : false);
@@ -293,6 +308,19 @@ export class CloudCompanion implements CompanionService {
 
   async personalAction(request: PersonalRequest, signal: AbortSignal): Promise<string> {
     if (request.action === 'clarify') return request.message;
+    if (request.action === 'completeFollowUp') {
+      signal.throwIfAborted();
+      const completed = await this.personal.completeFollowUpByName(request.text);
+      return `I marked ${completed.text} done.`;
+    }
+    if (request.action === 'listFollowUps') {
+      const followUps = (await this.personal.listFollowUps()).filter(item => item.status !== 'completed');
+      if (!followUps.length) return 'You have no open follow-ups.';
+      const overdue = followUps.filter(item => item.status === 'overdue').length;
+      return `You have ${followUps.length} open follow-up${followUps.length === 1 ? '' : 's'}.` +
+        (overdue ? ` ${overdue} ${overdue === 1 ? 'is' : 'are'} overdue.` : '') +
+        ` The first is ${followUps[0].text}. See Follow-ups in the companion for details.`;
+    }
     if (request.action === 'list') {
       const { notes, reminders } = await this.personal.list();
       const items = request.kind === 'note' ? notes :
@@ -304,7 +332,7 @@ export class CloudCompanion implements CompanionService {
       const more = items.length > 1 ? ' The rest are in the companion app.' : '';
       return `Your first ${request.kind} is “${first.text}”.${due}${more}`;
     }
-    if (request.kind === 'reminder') await this.requireAlerts('Turn on Saoirse alerts in the companion app to set a reminder.');
+    if (request.kind !== 'note') await this.requireAlerts('Turn on Saoirse alerts in the companion app to set a reminder.');
     await this.personal.create(request, signal);
     return request.kind === 'note' ? 'I saved your note in the companion app.' :
       `I’ll remind you ${formatPersonalDueAt(request.dueAt, this.cfg.deviceTz)}.`;
@@ -319,8 +347,89 @@ export class CloudCompanion implements CompanionService {
   }
 
   async homeControl(request: HomeRequest, signal: AbortSignal): Promise<string> {
-    return this.home ? this.home.speak(request, signal, outcome => console.info(`[smart home] ${outcome}`)) :
-      'Smart Home isn’t connected yet.';
+    if (!this.home) return 'Smart Home isn’t connected yet.';
+    let outcomes: HomeActivityOutcome[] = [];
+    try {
+      return await this.home.speak(request, signal, outcome => console.info(`[smart home] ${outcome}`), result => { outcomes = result; });
+    } finally {
+      await this.recordActivity({ source: 'voice', action: 'device control', outcomes });
+    }
+  }
+
+  private async recordActivity(entry: HomeActivityInput): Promise<void> {
+    await this.activity.record(entry).catch(() => console.warn('[companion] could not save activity outcome'));
+  }
+
+  private async runSavedRoutine(routine: HomeRoutine, signal: AbortSignal) {
+    const now = Date.now();
+    const zone = this.cfg.deviceTz;
+    const home = this.home;
+    if (routine.steps.some(step => step.kind === 'reminder')) {
+      await this.requireAlerts('Turn on Saoirse alerts before running a routine with a reminder.');
+    }
+    const result = await runRoutine(routine, {
+      prepareDevice: step => {
+        if (!home) throw new RequestError(503, 'Smart Home isn’t connected yet.');
+        return home.prepareDeviceAction(step);
+      },
+      runDevice: (device, stepSignal) => home!.runDeviceAction(device, stepSignal),
+      checkReminder: step => { routineReminderRequest(step, now, zone); },
+      remind: (step, stepSignal) => this.personal.create(routineReminderRequest(step, now, zone), stepSignal),
+    }, signal);
+    await this.recordActivity({ source: 'routine', action: 'routine run', outcomes: result.outcomes });
+    return result;
+  }
+
+  private async generateBrief(origin: string | undefined, signal: AbortSignal) {
+    const startingPlace = origin ?? await this.assistantFeatures.briefOrigin();
+    const settings = this.cfg.iCloudCalendar;
+    const calendar = settings ? new ICloudCalendar(new ICloudDav(settings, fetch), this.cfg.deviceTz, settings.name) : undefined;
+    const brief = await makeMorningBrief({ appointment: calendar?.nextAppointment.bind(calendar), personal: () => this.personal.list() },
+      Date.now(), signal, startingPlace);
+    signal.throwIfAborted();
+    await this.assistantFeatures.saveBrief(brief, origin);
+    return brief;
+  }
+
+  async assistantFeature(request: AssistantFeatureRequest, signal: AbortSignal): Promise<{ reply: string; card?: LiveCard }> {
+    switch (request.kind) {
+      case 'room history': return { reply: await this.roomHistory.speak(this.cfg.deviceTz) };
+      case 'activity': {
+        const [last] = await this.activity.list();
+        if (!last) return { reply: 'There are no recorded device or routine actions yet.' };
+        const results = last.outcomes.map(step => `${step.target}, ${step.action}, ${step.status}`).slice(0, 5);
+        return { reply: `My last action was ${last.action === 'routine run' ? 'a routine' : 'a device command'}. ${results.join('. ')}.` +
+          (last.outcomes.length > results.length ? ' Open Activity for every step.' : '') };
+      }
+      case 'routine': {
+        const routine = await this.routines.find(request.name);
+        signal.throwIfAborted();
+        return routine ? await this.runSavedRoutine(routine, signal) : { reply: 'I couldn’t find that saved routine. Check its name in the companion app.' };
+      }
+      case 'brief': {
+        const brief = await this.generateBrief(readBriefOrigin(request), signal);
+        const spoken = speakMorningBrief(brief, this.cfg.deviceTz);
+        if (!request.send) return { reply: spoken };
+        const push = this.push;
+        const sent = push && await this.notify(registration => push.sendMorningBrief(registration, { id: brief.id, expiresAt: Date.now() + 60 * 60_000 }));
+        return { reply: sent ? 'I sent your morning brief to your iPhone.' : 'I saved the brief in the companion app. The phone alert couldn’t be confirmed.' };
+      }
+      case 'shortcut': {
+        const shortcut = await this.assistantFeatures.shortcut(request.name);
+        if (!shortcut) return { reply: 'I couldn’t find that shortcut. Check its name in the companion app.' };
+        signal.throwIfAborted();
+        let card: LiveCard | undefined;
+        let summary: string | undefined;
+        let directions: DirectionsRoute | undefined;
+        const display = (value: LiveCard, spoken?: string, route?: DirectionsRoute) => { card = value; summary = spoken; directions = route; };
+        const result = shortcut.kind === 'bus'
+          ? await transportTool(fetch).run({ mode: 'bus', stop: ELMS_ROAD, letter: shortcut.stop }, signal, display)
+          : await directionsTool(fetch).run({ origin: shortcut.origin, destination: shortcut.destination, mode: shortcut.mode }, signal, display);
+        signal.throwIfAborted();
+        if (directions) await this.publishDirections(directions).catch(() => console.warn('[companion] shortcut route handoff failed'));
+        return { reply: summary ?? result.replace(/^Error: /, ''), card };
+      }
+    }
   }
 
   private async latestDirections(): Promise<DirectionsHandoff | null> {
@@ -396,6 +505,7 @@ export class CloudCompanion implements CompanionService {
           return send(res, 200, await this.personal.list());
         case 'POST /personal-items': {
           const input = await json(req);
+          if (input.kind === 'follow-up') throw new RequestError(400, 'Open Follow-ups to save a follow-up.');
           if (input.kind === 'reminder') await this.requireAlerts('Turn on Saoirse alerts in the companion app to set a reminder.');
           return send(res, 201, await this.personal.create(input));
         }
@@ -404,6 +514,53 @@ export class CloudCompanion implements CompanionService {
         case 'DELETE /personal-items':
           await this.personal.remove(target.searchParams.get('id'));
           return send(res, 204);
+        case 'GET /follow-ups':
+          return send(res, 200, { followUps: await this.personal.listFollowUps() });
+        case 'POST /follow-ups': {
+          const { text, dueAt } = await json(req);
+          await this.requireAlerts('Turn on Saoirse alerts in the companion app to save a follow-up.');
+          return send(res, 201, await this.personal.create({ kind: 'follow-up', text, dueAt }));
+        }
+        case 'PATCH /follow-ups': {
+          if ((await json(req)).status !== 'completed') throw new RequestError(400, 'Choose a follow-up to complete.');
+          return send(res, 200, await this.personal.completeFollowUp(target.searchParams.get('id')));
+        }
+        case 'GET /room-history':
+          return send(res, 200, await this.roomHistory.list(target.searchParams.get('days') ?? undefined));
+        case 'GET /shortcuts':
+          return send(res, 200, { shortcuts: await this.assistantFeatures.listShortcuts() });
+        case 'POST /shortcuts':
+          return send(res, 200, await this.assistantFeatures.saveShortcut(await json(req)));
+        case 'DELETE /shortcuts':
+          await this.assistantFeatures.removeShortcut(target.searchParams.get('id'));
+          return send(res, 204);
+        case 'GET /morning-brief':
+          return send(res, 200, { brief: await this.assistantFeatures.brief() });
+        case 'POST /morning-brief':
+          return send(res, 200, { brief: await this.generateBrief(readBriefOrigin(await json(req)), AbortSignal.timeout(25_000)) });
+        case 'GET /routines':
+          return send(res, 200, { routines: await this.routines.list() });
+        case 'POST /routines':
+          return send(res, 201, await this.routines.create(await json(req)));
+        case 'PATCH /routines':
+          return send(res, 200, await this.routines.update(target.searchParams.get('id'), await json(req)));
+        case 'DELETE /routines':
+          await this.routines.remove(target.searchParams.get('id'));
+          return send(res, 204);
+        case 'POST /routines/run': {
+          const routine = await this.routines.get((await json(req)).id);
+          if (!routine) throw new RequestError(404, 'That saved routine is no longer available.');
+          const disconnect = new AbortController();
+          const cancel = () => disconnect.abort();
+          res.once('close', cancel);
+          if (res.destroyed) cancel();
+          try {
+            const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(42_000)]);
+            return send(res, 200, await this.runSavedRoutine(routine, signal));
+          } finally { res.off('close', cancel); }
+        }
+        case 'GET /activity':
+          return send(res, 200, { activity: await this.activity.list() });
         case 'GET /room-monitor':
           return send(res, 200, await this.rooms.latest());
         case 'PUT /room-monitor':
@@ -428,8 +585,14 @@ export class CloudCompanion implements CompanionService {
           if (res.destroyed) cancel();
           const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(write ? 42_000 : 34_000)]);
           try {
-            const result = write ? await this.home.apply(await json(req), signal) :
-              { configured: true, devices: await this.home.list(signal) };
+            if (!write) return send(res, 200, { configured: true, devices: await this.home.list(signal) });
+            const input = await json(req);
+            const result = await this.home.apply(input, signal);
+            if (input.action === 'on' || input.action === 'off' || input.action === 'brightness') {
+              await this.recordActivity({ source: 'app', action: 'device control', outcomes: [
+                { target: result.name, kind: 'device', action: input.action, status: 'confirmed' },
+              ] });
+            }
             return send(res, 200, result);
           } finally { res.off('close', cancel); }
         }

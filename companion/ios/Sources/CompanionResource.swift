@@ -4,6 +4,7 @@ import Observation
 @MainActor @Observable
 final class CompanionResource<Value: Decodable> {
     let path: String
+    private let query: [URLQueryItem]
     private(set) var value: Value?
     private(set) var problem: String?
     var updating: Bool { updateID != nil }
@@ -11,7 +12,10 @@ final class CompanionResource<Value: Decodable> {
     private var revision = 0
     private var updateID: UUID?
 
-    init(_ path: String) { self.path = path }
+    init(_ path: String, query: [URLQueryItem] = []) {
+        self.path = path
+        self.query = query
+    }
 
     func refresh(using client: CompanionClient?) async {
         if self.client != client {
@@ -58,7 +62,7 @@ final class CompanionResource<Value: Decodable> {
         revision += 1
         let requestedAt = revision
         do {
-            let response = try await client.getData(path)
+            let response = try await client.getData(path, query: query)
             guard !Task.isCancelled, client == self.client, requestedAt == revision else { return }
             value = try CompanionClient.decode(response)
             problem = nil

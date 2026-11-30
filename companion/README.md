@@ -6,6 +6,19 @@ The iOS app manages one Saoirse robot. Wi-Fi setup uses the existing nearby Blue
 
 Open [Saoirse.xcodeproj](ios/Saoirse.xcodeproj) in Xcode. Select the Saoirse scheme and an iOS 17 or newer simulator or device. For an iPhone, select your Apple development team in Signing & Capabilities. The checked-in project is generated from [project.yml](ios/project.yml) with `xcodegen generate`.
 
+## Assistant
+
+Open **Assistant** in the companion to create routines and voice shortcuts, refresh your morning brief, review room history, complete follow-ups, and check device and routine outcomes.
+
+- Say “Turn on bulb one and turn off bulb two” to give each approved device its own action. Saoirse resolves the full request before switching anything.
+- Save a routine with device actions, brightness changes, and reminders for today or tomorrow. Say “Run routine Wind down” to run it.
+- Say “My bus” for Elms Road Stop C. A saved shortcut with that name can point to Stop C or J. Say “Heading home” after saving a route with that name, or say “Shortcut” followed by any saved shortcut name.
+- Say “Morning brief” for your next appointment and reminders, or “Send me my morning brief” for a phone alert. Enter a starting place in the companion to include a live TfL journey. The alert keeps the brief details inside the app.
+- Ask “When does this room get most humid?” for the highest average hour in the available room history. Room history keeps up to 30 days of hourly averages. Use Room Monitoring for a sustained temperature alert.
+- Say “Follow up on the invoice on Friday” to save a dated task, or “Complete follow-up the invoice” using its saved title. A date without a time uses 9 a.m. local time. Say “What did you just do?” for the latest device or routine outcome.
+
+Apply [the routines and activity schema](saoirse-server/companion-home-routines.sql) and [the assistant migrations](saoirse-server/migrations) after the base companion schema. The relay role needs read and write access to the five new assistant tables, including the room-history table written by the room-sample trigger.
+
 ## Vercel and Neon deployment
 
 The Vercel functions preserve Saoirse's OTA, vision and voice routes and add the companion endpoints. Apply [companion-schema.sql](saoirse-server/companion-schema.sql) to a dedicated Neon database. Set `COMPANION_DATABASE_URL`, `COMPANION_DEVICE_ID` and `COMPANION_TOKEN` on the Vercel project. Use a separate database role with access to the companion tables and the transcript ID sequence. Keep the existing provider and OTA credentials in the Vercel secret store.

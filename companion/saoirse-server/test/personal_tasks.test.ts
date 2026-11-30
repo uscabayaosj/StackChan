@@ -78,6 +78,41 @@ describe('durable personal items', () => {
     expect(readPersonalReminderTick({ id, step: 18 })).toBeUndefined();
   });
 
+  it('uses the existing delivery queue for a new follow-up and marks its state against the due time', async () => {
+    const { sql, transaction, schedule, tasks } = setup();
+    const dueAt = now + minute;
+    transaction.mockResolvedValueOnce([[], [{ id }]]);
+    const item = await tasks.create({ kind: 'follow-up', text: 'Chase the invoice', dueAt });
+    expect(item).toMatchObject({ dueAt, status: 'pending' });
+    expect(sql.mock.calls[1]).toContain(true);
+    expect(schedule).toHaveBeenCalledWith({ id: item.id, step: 0 }, 60, dueAt + 15 * minute);
+    sql.mockResolvedValueOnce([
+      reminder(dueAt), reminder(now - minute, 'reminded'),
+      { ...reminder(now - minute, 'completed'), completedAt: now },
+    ]);
+    expect((await tasks.listFollowUps()).map(row => row.status)).toEqual(['pending', 'overdue', 'completed']);
+  });
+
+  it('only completes an unambiguous follow-up by voice and skips a later delivery once complete', async () => {
+    const { sql, remind, tasks } = setup();
+    sql.mockResolvedValueOnce([{ matchCount: 2 }]);
+    await expect(tasks.completeFollowUpByName('Take the adapter')).rejects.toMatchObject({ status: 409 });
+    expect(sql.mock.calls[0]).toContain('take the adapter');
+    expect((sql.mock.calls[0][0] as string[]).join('?')).toContain('(SELECT count(*) FROM matches) = 1');
+    const complete = { ...reminder(now + minute, 'completed'), followUp: true, completedAt: now };
+    sql.mockResolvedValueOnce([{ ...complete, matchCount: 1 }]);
+    await expect(tasks.completeFollowUpByName('Take the adapter.')).resolves.toMatchObject({ status: 'completed', completedAt: now });
+    sql.mockResolvedValueOnce([complete]);
+    await tasks.check(tick);
+    expect(remind).not.toHaveBeenCalled();
+  });
+
+  it('allows an existing completed follow-up to be read back after completing it by ID', async () => {
+    const { sql, tasks } = setup();
+    sql.mockResolvedValueOnce([{ ...reminder(now + minute, 'completed'), completedAt: now - 1 }]);
+    await expect(tasks.completeFollowUp(id)).resolves.toMatchObject({ id, status: 'completed', completedAt: now - 1 });
+  });
+
   it('preserves a queued reminder when the spoken confirmation is interrupted', async () => {
     const { sql, transaction, schedule, tasks } = setup();
     transaction.mockResolvedValueOnce([[], [{ id }]]);

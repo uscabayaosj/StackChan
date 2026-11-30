@@ -15,6 +15,7 @@ export interface DirectionsRoute {
   totalSteps: number;
   geometry: Coordinate[];
   source: string;
+  disruptions?: string[];
 }
 
 type ErrorCode = 'invalid_request' | 'ambiguous_place' | 'no_route' | 'unavailable';
@@ -27,7 +28,7 @@ interface Options {
   bias?: { latitude: number; longitude: number };
 }
 type Place = { name: string; point: Coordinate };
-type RouteData = Pick<DirectionsRoute, 'source' | 'distanceMeters' | 'durationMinutes' | 'steps' | 'geometry'>;
+type RouteData = Pick<DirectionsRoute, 'source' | 'distanceMeters' | 'durationMinutes' | 'steps' | 'geometry' | 'disruptions'>;
 const unavailable = () => new DirectionsError('unavailable', 'The directions service is unavailable. Please try again shortly.');
 const noRoute = () => new DirectionsError('no_route', 'I couldn’t find a route for those places and that mode of travel.');
 const modes = { walk: 'pedestrian', cycle: 'bicycle', drive: 'auto' } as const;
@@ -189,7 +190,8 @@ type TfLJourney = {
   duration?: number;
   startDateTime?: string;
   arrivalDateTime?: string;
-  legs?: { instruction?: { summary?: string }; mode?: { id?: string }; distance?: number; path?: { lineString?: string } }[];
+  legs?: { instruction?: { summary?: string }; mode?: { id?: string }; distance?: number; path?: { lineString?: string };
+    disruptions?: { summary?: string; description?: string }[] }[];
 };
 type TfLSearchTime = { timeIs: 'Arriving'; at: number } | { timeIs: 'Departing' };
 const TFL_ZONE = 'Europe/London';
@@ -219,9 +221,11 @@ function transitRouteData(journey: TfLJourney): RouteData | undefined {
   const steps = legs.map(leg => ({ instruction: tidy(leg.instruction?.summary),
     distanceMeters: leg.mode?.id === 'walking' && positive(leg.distance) ? Math.round(leg.distance) : undefined,
     badge: leg.mode?.id === 'walking' ? 'Walk' : undefined }));
+  const disruptions = [...new Set(legs.flatMap(leg => Array.isArray(leg.disruptions)
+    ? leg.disruptions.map(item => (tidy(item?.summary) || tidy(item?.description)).slice(0, 200)).filter(Boolean) : []))].slice(0, 4);
   // TfL can report tens of metres for a bus journey across London. Only its walk lengths are usable.
   return { source: 'Powered by TfL', durationMinutes: Math.max(1, Math.round(journey.duration)),
-    steps, geometry: bounded(legs.map(leg => tflShape(leg.path?.lineString))) };
+    steps, geometry: bounded(legs.map(leg => tflShape(leg.path?.lineString))), ...(disruptions.length ? { disruptions } : {}) };
 }
 
 async function transitRoute(from: Place, to: Place, request: typeof fetch, signal: AbortSignal): Promise<RouteData> {

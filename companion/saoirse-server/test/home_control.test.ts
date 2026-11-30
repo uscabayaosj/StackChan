@@ -74,13 +74,13 @@ describe('smart home controls', () => {
     expect(exchange).toHaveBeenLastCalledWith({ action: 'off', id: labelled.id }, signal);
   });
 
-  it('never falls back to outlets, other brands, different numbers or a second action', async () => {
+  it('never guesses an outlet, another brand, another number or a conversational follow-up', async () => {
     const exchange = vi.fn();
     const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo2, outlet1]) }, exchange)!;
     for (const phrase of ['Turn on light one.', 'Turn on Hue bulb two.', 'Turn on Tap o bulb one.']) {
       await expect(home.speak(parseHomeRequest(phrase)!, signal)).resolves.toMatch(/couldn’t match/);
     }
-    expect(parseHomeRequest('Turn on tap o bulb two and turn off the desk outlet.')).toBeUndefined();
+    expect(parseHomeRequest('Turn on tap o bulb two and then tell me about its power usage.')).toBeUndefined();
     expect(exchange).not.toHaveBeenCalled();
   });
 
@@ -147,6 +147,42 @@ describe('smart home controls', () => {
       .resolves.toBe('Tapo bulb 1 is off. I couldn’t confirm Tapo bulb 2.');
     expect(report.mock.calls).toEqual([['named group off confirmed 1 of 2']]);
     expect(exchange.mock.calls.map(([command]) => command)).toEqual([tapo1, tapo2].map(({ id }) => ({ id, action: 'off' })));
+  });
+
+  it('executes two different confirmed actions in one utterance', async () => {
+    const exchange = vi.fn().mockResolvedValueOnce([{ id: tapo1.id, state: 'on' }])
+      .mockResolvedValueOnce([{ id: tapo2.id, state: 'off' }]);
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, outlet1]) }, exchange)!;
+    const request = parseHomeRequest('Turn on bulb one and turn off bulb two.')!;
+    expect(request).toEqual({ action: 'mixed', actions: [{ action: 'on', name: 'bulb 1' }, { action: 'off', name: 'bulb 2' }] });
+    expect(isGroupPowerRequest(request)).toBe(true);
+    const activity = vi.fn();
+    await expect(home.speak(request, signal, undefined, activity)).resolves.toBe('Tapo bulb 1 is on. Tapo bulb 2 is off.');
+    expect(exchange.mock.calls.map(([command]) => command)).toEqual([
+      { id: tapo1.id, action: 'on' }, { id: tapo2.id, action: 'off' },
+    ]);
+    expect(activity).toHaveBeenCalledWith([
+      { kind: 'device', target: tapo1.name, action: 'on', status: 'confirmed' },
+      { kind: 'device', target: tapo2.name, action: 'off', status: 'confirmed' },
+    ]);
+  });
+
+  it('rejects conflicting aliases or an unapproved mixed target before any writes', async () => {
+    const exchange = vi.fn();
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([tapo1, tapo2, outlet1]) }, exchange)!;
+    await expect(home.speak(parseHomeRequest('Turn on bulb one and turn off Tap oh bulb one.')!, signal)).resolves.toMatch(/conflicting actions/);
+    await expect(home.speak(parseHomeRequest('Turn on bulb one and turn off reading outlet.')!, signal)).resolves.toMatch(/couldn’t match/);
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('shares approved dimming checks with routine execution', async () => {
+    const exchange = vi.fn(async () => [{ id: tapo1.id, state: 'on', brightnessPercent: 35 }]);
+    const home = HomeControls.fromExchange({ SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify([{ ...tapo1, dimmable: true }, outlet1]) }, exchange)!;
+    expect(() => home.prepareDeviceAction({ name: outlet1.name, action: 'brightness', brightnessPercent: 35 })).toThrow(/approved dimmable light/);
+    expect(() => home.prepareDeviceAction({ name: 'Tapo bulb one hundred', action: 'on' })).toThrow(/approved device/);
+    const prepared = home.prepareDeviceAction({ name: tapo1.name, action: 'brightness', brightnessPercent: 35 });
+    await expect(home.runDeviceAction(prepared, signal)).resolves.toMatchObject({ id: tapo1.id, brightnessPercent: 35 });
+    expect(exchange).toHaveBeenCalledWith({ id: tapo1.id, action: 'brightness', brightnessPercent: 35 }, signal);
   });
 
   it('recognizes a single selected outlet and leaves robot lighting alone', () => {

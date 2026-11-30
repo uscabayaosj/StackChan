@@ -14,6 +14,7 @@ export interface DirectionsPushSender {
     plan: { id: string; expiresAt: number; stage: 'ready' | 'reminder' }): Promise<PushResult>;
   sendRoomMonitor(registration: PushRegistration, rule: { id: string; expiresAt: number }): Promise<PushResult>;
   sendPersonalReminder(registration: PushRegistration, reminder: { id: string; expiresAt: number }): Promise<PushResult>;
+  sendMorningBrief(registration: PushRegistration, brief: { id: string; expiresAt: number }): Promise<PushResult>;
 }
 
 const validAlertId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -102,7 +103,7 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
     collapseId: string;
     body: string;
     data: { kind: 'directions'; routeId: string } | { kind: 'bus-watch'; watchId: string } | { kind: 'leave-plan'; planId: string } |
-      { kind: 'room-monitor'; ruleId: string } | { kind: 'personal-reminder'; reminderId: string };
+      { kind: 'room-monitor'; ruleId: string } | { kind: 'personal-reminder'; reminderId: string } | { kind: 'morning-brief'; briefId: string };
   }): Promise<PushResult> {
     const token = tokens[registration.environment];
     if (!token || !/^(?:[0-9a-f]{2}){1,256}$/i.test(registration.token) ||
@@ -170,6 +171,15 @@ export function createDirectionsPushSender(env: NodeJS.ProcessEnv = process.env)
         collapseId: 'personal-reminder:' + reminder.id,
         body: 'You have a reminder due.',
         data: { kind: 'personal-reminder', reminderId: reminder.id },
+      });
+    },
+    async sendMorningBrief(registration, brief) {
+      if (!validAlertId.test(brief.id)) return 'unavailable';
+      return sendAlert(registration, {
+        expiresAt: brief.expiresAt,
+        collapseId: 'morning-brief',
+        body: 'Your morning brief is ready.',
+        data: { kind: 'morning-brief', briefId: brief.id },
       });
     },
   };

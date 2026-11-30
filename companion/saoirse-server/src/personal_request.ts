@@ -4,24 +4,38 @@ import { MAX_PERSONAL_REMINDER_DAYS, MAX_PERSONAL_TEXT } from './personal_tasks.
 
 type Clock = { hour: number; minute: number };
 
-export type ReminderTimeChoice = { text: string; clock: Clock; amDueAt?: number; pmDueAt?: number };
+export type ReminderTimeChoice = { text: string; clock: Clock; amDueAt?: number; pmDueAt?: number; kind?: 'follow-up' };
 
 export type PersonalRequest =
   | { action: 'list'; kind: 'note' | 'reminder' }
   | { action: 'create'; kind: 'note'; text: string }
   | { action: 'create'; kind: 'reminder'; text: string; dueAt: number }
+  | { action: 'create'; kind: 'follow-up'; text: string; dueAt: number }
+  | { action: 'listFollowUps' }
+  | { action: 'completeFollowUp'; text: string }
   | { action: 'clarify'; message: string; reminderTimeChoice?: ReminderTimeChoice };
 
 const PREFIX = /^(?:(?:okay|ok)[\s,.:!?-]+)?(?:(?:(?:hi|hey)[\s,]+)?(?:saoirse|stack[\s-]*chan)[\s,.:!?-]+)?(?:please[\s,]+)?(?:(?:can|could|would) you\s+)?/i;
 const LIST = /^(?:what are|list|show(?: me)?|read(?: me)?)\s+my\s+(?:(?:saved\s+)?(notes)|saved\s+(reminders))[.!?]*$/i;
 const NOTE = /^(?:make|take|add|write)(?: me)? a note\b(?:\s+(?:that|saying)\b)?[\s,:-]*/i;
 const REMINDER = /^(?:remind me|set a reminder)\b[\s,:-]*/i;
+const FOLLOW_UP = /^(?:(?:set|add|create) (?:a )?follow[ -]up(?: (?:for|on|to))?|follow up on)\b[\s,:-]*/i;
+const INCOMPLETE = /,?\s+if i(?: (?:haven['’]t|have not)|['’]ve not) (?:marked (?:it|that) (?:as )?done|completed it|finished it)(?: by then)?[.!?]*$/i;
+const FOLLOW_UP_LIST = /^(?:what are|list|show(?: me)?|read(?: me)?)\s+my\s+(?:(?:open|pending)\s+)?follow[ -]ups[.!?]*$/i;
+const FOLLOW_UP_COMPLETE = /^(?:mark (?:the )?follow[ -]up\s+(.+?)\s+(?:as )?done|complete (?:the )?follow[ -]up\s+(.+?))[.!?]*$/i;
 const RELATIVE_TIME = /\b(?:in|after)\s+(?:[\w.-]+\s+){1,5}(?:seconds?|minutes?|hours?)\b/i;
 const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
 const DATE = String.raw`(?:the day after tomorrow|day after tomorrow|tomorrow|today|\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)?\s+(?:${MONTHS.join('|')})\s+\d{4})`;
 const DAY_THEN_TIME = new RegExp(`^(?:on\\s+)?(${DATE})\\s+at\\s+(.+)$`, 'i');
 const TIME_THEN_DAY = new RegExp(`^at\\s+(.+?)\\s+(?:on\\s+)?(${DATE})$`, 'i');
 const TASK_THEN_SCHEDULE = new RegExp(`^to\\s+(.+?)\\s+((?:on\\s+)?${DATE}\\s+at\\s+.+|at\\s+.+?\\s+(?:on\\s+)?${DATE})$`, 'i');
+const WEEKDAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+const FOLLOW_UP_DATE = `(?:${DATE}|(?:next )?(?:${WEEKDAYS.join('|')}))`;
+const FOLLOW_UP_DAY_THEN_TIME = new RegExp(`^(?:(?:on|by)\\s+)?(${FOLLOW_UP_DATE})(?:\\s+at\\s+(.+))?$`, 'i');
+const FOLLOW_UP_TIME_THEN_DAY = new RegExp(`^at\\s+(.+?)\\s+(?:on\\s+)?(${FOLLOW_UP_DATE})$`, 'i');
+const FOLLOW_UP_TASK_THEN_SCHEDULE = new RegExp(
+  `^(?:to\\s+)?(.+?)\\s+((?:(?:on|by)\\s+)?${FOLLOW_UP_DATE}(?:\\s+at\\s+.+)?|at\\s+.+?\\s+(?:on\\s+)?${FOLLOW_UP_DATE})$`, 'i');
+const FOLLOW_UP_PROMPT = 'Say the full follow-up and when it is due, for example “Follow up on the invoice on Friday at nine in the morning.”';
 const SMALL = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve',
   'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen'];
 const TENS = ['twenty', 'thirty', 'forty', 'fifty'];
@@ -94,6 +108,11 @@ function localDate(value: string, today: Temporal.PlainDate): Temporal.PlainDate
   if (value === 'today') return today;
   if (value === 'tomorrow') return today.add({ days: 1 });
   if (value.endsWith('day after tomorrow')) return today.add({ days: 2 });
+  const weekday = WEEKDAYS.indexOf(value.replace(/^next /, ''));
+  if (weekday >= 0) {
+    const days = (weekday + 1 - today.dayOfWeek + 7) % 7;
+    return today.add({ days: days === 0 && value.startsWith('next ') ? 7 : days });
+  }
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return Temporal.PlainDate.from(value, { overflow: 'reject' });
   const [date, month, year] = value.split(/\s+/);
   return Temporal.PlainDate.from({ day: Number(date.replace(/(?:st|nd|rd|th)$/, '')),
@@ -112,14 +131,14 @@ function toEpoch(date: Temporal.PlainDate, { hour, minute }: Clock, zone: string
   }
 }
 
-function dueTime(phrase: string, now: number, zone: string): { dueAt: number } | Omit<ReminderTimeChoice, 'text'> | undefined {
+function dueTime(phrase: string, now: number, zone: string, followUp = false): { dueAt: number } | Omit<ReminderTimeChoice, 'text'> | undefined {
   const value = cleanReply(phrase);
-  const dayFirst = DAY_THEN_TIME.exec(value);
-  const timeFirst = dayFirst ? undefined : TIME_THEN_DAY.exec(value);
+  const dayFirst = (followUp ? FOLLOW_UP_DAY_THEN_TIME : DAY_THEN_TIME).exec(value);
+  const timeFirst = dayFirst ? undefined : (followUp ? FOLLOW_UP_TIME_THEN_DAY : TIME_THEN_DAY).exec(value);
   const day = dayFirst?.[1] ?? timeFirst?.[2];
   const clock = dayFirst?.[2] ?? timeFirst?.[1];
-  if (!day || !clock) return;
-  const times = parseClockOptions(clock);
+  if (!day) return;
+  const times = clock ? parseClockOptions(clock) : followUp ? { exact: { hour: 9, minute: 0 } } : undefined;
   if (!times) return;
   try {
     const today = Temporal.Instant.fromEpochMilliseconds(now).toZonedDateTimeISO(zone).toPlainDate();
@@ -183,11 +202,18 @@ export function resolvePersonalReminderChoice(text: string, choice: ReminderTime
   }
   const dueAt = period === 'am' ? choice.amDueAt : choice.pmDueAt;
   if (!isFutureReminder(dueAt, now)) return { action: 'clarify', message: DATE_TIME_PROMPT };
-  return { action: 'create', kind: 'reminder', text: choice.text, dueAt };
+  return { action: 'create', kind: choice.kind ?? 'reminder', text: choice.text, dueAt };
 }
 
 export function parsePersonalRequest(text: string, now: number, zone: string): PersonalRequest | undefined {
   const words = text.trim().replace(PREFIX, '');
+  if (FOLLOW_UP_LIST.test(words)) return { action: 'listFollowUps' };
+  const completed = FOLLOW_UP_COMPLETE.exec(words);
+  if (completed) {
+    const title = (completed[1] ?? completed[2]).trim();
+    if (validText(title)) return { action: 'completeFollowUp', text: title };
+    return { action: 'clarify', message: 'Say the full name of the follow-up you finished.' };
+  }
   const list = LIST.exec(words);
   if (list) return { action: 'list', kind: list[1] ? 'note' : 'reminder' };
   const note = NOTE.exec(words);
@@ -196,31 +222,37 @@ export function parsePersonalRequest(text: string, now: number, zone: string): P
     return validText(content) ? { action: 'create', kind: 'note', text: content }
       : { action: 'clarify', message: 'What should the note say? Try saying “Make a note” followed by a short note.' };
   }
-  const reminder = REMINDER.exec(words);
+  const declaredFollowUp = FOLLOW_UP.exec(words);
+  const reminder = declaredFollowUp ?? REMINDER.exec(words);
   if (!reminder) return;
-  const rest = words.slice(reminder[0].length);
-  const taskFirst = TASK_THEN_SCHEDULE.exec(rest.replace(/[.!?]+$/, ''));
+  const followUp = !!declaredFollowUp || INCOMPLETE.test(words);
+  const rest = words.slice(reminder[0].length).replace(INCOMPLETE, '');
+  const taskFirst = (followUp ? FOLLOW_UP_TASK_THEN_SCHEDULE : TASK_THEN_SCHEDULE).exec(rest.replace(/[.!?]+$/, ''));
   const scheduleFirst = taskFirst ? undefined : /^(.+?)\s+(?:to|about)\s+(.+)$/is.exec(rest);
   const schedule = scheduleFirst?.[1] ?? taskFirst?.[2];
   const content = (scheduleFirst?.[2] ?? taskFirst?.[1] ?? '').trim();
-  const requestedTime = schedule ? dueTime(schedule, now, zone) : undefined;
+  const requestedTime = schedule ? dueTime(schedule, now, zone, followUp) : undefined;
   if (!requestedTime) {
+    if (followUp) return { action: 'clarify', message: FOLLOW_UP_PROMPT };
     // Short countdown-style reminders still go through the robot's normal tools.
     if (RELATIVE_TIME.test(schedule ?? rest)) return;
     return { action: 'clarify', message: DATE_TIME_PROMPT };
   }
-  const missingText = 'Say the reminder again with a short description.';
+  const missingText = followUp ? FOLLOW_UP_PROMPT : 'Say the reminder again with a short description.';
+  if (followUp && /^(?:(?:chase|do|finish|complete|follow up on)\s+)?(?:this|it|that|this task)$/i.test(content)) {
+    return { action: 'clarify', message: 'What should I follow up on? Say the task name and when it is due.' };
+  }
   if ('dueAt' in requestedTime) {
     const { dueAt } = requestedTime;
     if (!isFutureReminder(dueAt, now)) return { action: 'clarify', message: FUTURE_PROMPT };
     if (!validText(content)) return { action: 'clarify', message: missingText };
-    return { action: 'create', kind: 'reminder', text: content, dueAt };
+    return { action: 'create', kind: followUp ? 'follow-up' : 'reminder', text: content, dueAt };
   }
   const amDueAt = isFutureReminder(requestedTime.amDueAt, now) ? requestedTime.amDueAt : undefined;
   const pmDueAt = isFutureReminder(requestedTime.pmDueAt, now) ? requestedTime.pmDueAt : undefined;
   if (amDueAt === undefined && pmDueAt === undefined) return { action: 'clarify', message: FUTURE_PROMPT };
   if (!validText(content)) return { action: 'clarify', message: missingText };
-  return askForTimeChoice({ text: content, clock: requestedTime.clock, amDueAt, pmDueAt });
+  return askForTimeChoice({ text: content, clock: requestedTime.clock, amDueAt, pmDueAt, ...(followUp ? { kind: 'follow-up' } : {}) });
 }
 
 export function formatPersonalDueAt(timestamp: number, zone: string): string {

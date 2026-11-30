@@ -23,6 +23,8 @@ import { RequestError } from './companion.js';
 import { isGroupPowerRequest, parseHomeRequest, type HomeRequest } from './home_control.js';
 import { parsePersonalRequest, resolvePersonalReminderChoice, type PersonalRequest, type ReminderTimeChoice } from './personal_request.js';
 import { parseRoomRequest, type RoomRuleInput } from './room_monitor.js';
+import { parseAssistantFeature, type AssistantFeatureRequest } from './assistant_features.js';
+import { asksForRoomHistory } from './room_history.js';
 
 export interface SessionSocket {
   sendText(json: object): void;
@@ -40,6 +42,7 @@ export interface SessionDeps {
   personalAction?: (request: PersonalRequest, signal: AbortSignal) => Promise<string>;
   setRoomRule?: (request: RoomRuleInput, signal: AbortSignal) => Promise<string>;
   homeControl?: (request: HomeRequest, signal: AbortSignal) => Promise<string>;
+  assistantFeature?: (request: AssistantFeatureRequest, signal: AbortSignal) => Promise<{ reply: string; card?: LiveCard }>;
   config: Config;
   codec: OpusCodec;
   /** Each call gets the turn's signal: aborted on barge-in (`abort`) and when the socket closes. */
@@ -435,9 +438,14 @@ export class Session {
         : undefined));
     const roomRequest = this.deps.setRoomRule && parseRoomRequest(text);
     const homeRequest = this.deps.homeControl && parseHomeRequest(assistantTask ?? text);
+    const feature: AssistantFeatureRequest | undefined = this.deps.assistantFeature
+      ? parseAssistantFeature(assistantTask ?? text) ?? (asksForRoomHistory(assistantTask ?? text) ? { kind: 'room history' } : undefined)
+      : undefined;
     const groupPower = homeRequest && isGroupPowerRequest(homeRequest);
-    const namedGroup = homeRequest && 'names' in homeRequest;
-    const privateUtility = !!(personalRequest || roomRequest || homeRequest);
+    const namedGroup = homeRequest && (homeRequest.action === 'mixed' || 'names' in homeRequest);
+    const featureAck = feature?.kind === 'routine' ? 'I’ll run that routine.' : feature?.kind === 'brief' ? 'I’ll check your day.' : undefined;
+    const earlySpeech = groupPower ? namedGroup ? 'I’ll check and switch those devices.' : 'I’ll switch the approved lights.' : featureAck;
+    const privateUtility = !!(personalRequest || roomRequest || homeRequest || feature);
     const calendarName = this.deps.config.iCloudCalendar?.name;
     const leaveRequest = parseLeaveRequest(assistantTask ?? text) ??
       (assistantTask === undefined && now < this.departureOriginUntil && !asksAboutCalendar(text, calendarName) &&
@@ -556,7 +564,7 @@ export class Session {
     let assistantDirectionsCard: LiveCard | undefined;
     try {
       if (privateUtility) {
-        replyRoute = homeRequest ? namedGroup ? 'smart home device group' : groupPower ? 'smart home light group' : 'smart home' : 'Saoirse controls';
+        replyRoute = homeRequest ? namedGroup ? 'smart home device group' : groupPower ? 'smart home light group' : 'smart home' : feature?.kind ?? 'Saoirse controls';
         busReply = false;
         this.lastTransport = undefined;
         this.directionsQuestion = undefined;
@@ -564,18 +572,23 @@ export class Session {
         if (personalRequest?.action === 'clarify') {
           full = personalRequest.message;
         } else {
-          if (groupPower) {
+          if (earlySpeech) {
             sendEmotion();
-            await speak(namedGroup ? 'I’ll check and switch those devices.' : 'I’ll switch the approved lights.');
+            await speak(earlySpeech);
             if (this.abortRequested || signal.aborted) return;
           }
-          const stopKeepAlive = groupPower ? keepSpeaking() : undefined;
+          const stopKeepAlive = earlySpeech ? keepSpeaking() : undefined;
           try {
-            const deadline = homeRequest ? 42_000 : 9_000;
+            const deadline = homeRequest || feature?.kind === 'routine' ? 42_000 : feature?.kind === 'brief' ? 28_000 : feature ? 14_000 : 9_000;
             full = await callWithDeadline(replyRoute, deadline, signal, async s => {
               if (personalRequest && this.deps.personalAction) return this.deps.personalAction(personalRequest, s);
               if (roomRequest && this.deps.setRoomRule) return this.deps.setRoomRule(roomRequest, s);
               if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);
+              if (feature && this.deps.assistantFeature) {
+                const result = await this.deps.assistantFeature(feature, s);
+                if (result.card && !s.aborted) this.sendCard(result.card);
+                return result.reply;
+              }
               return 'This control is unavailable on this connection.';
             });
           } catch (error) {
@@ -586,7 +599,7 @@ export class Session {
           }
         }
         if (signal.aborted || this.abortRequested) return;
-        if (groupPower) for (const line of acc.push(full)) await speak(line);
+        if (earlySpeech) for (const line of acc.push(full)) await speak(line);
         await flushText();
         completed = !this.abortRequested;
         return;

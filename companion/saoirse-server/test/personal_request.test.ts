@@ -1,6 +1,39 @@
 import { describe, expect, it } from 'vitest';
 import { formatPersonalDueAt, parsePersonalRequest, resolvePersonalReminderChoice } from '../src/personal_request.js';
 
+describe('follow-up speech', () => {
+  const at = Date.parse('2026-07-03T08:00:00Z');
+  const london = 'Europe/London';
+
+  it('uses nine in the configured time zone for a date-only request', () => {
+    expect(parsePersonalRequest('Remind me to chase the invoice on Monday if I haven’t marked it done.', at, london))
+      .toEqual({ action: 'create', kind: 'follow-up', text: 'chase the invoice', dueAt: Date.parse('2026-07-06T08:00:00Z') });
+  });
+
+  it('preserves the follow-up when the speaker chooses AM or PM', () => {
+    const request = parsePersonalRequest('Follow up on renew the permit tomorrow at nine.', at, london);
+    if (request?.action !== 'clarify' || !request.reminderTimeChoice) throw new Error('Expected a follow-up time choice');
+    expect(resolvePersonalReminderChoice('In the morning', request.reminderTimeChoice, at)).toEqual({
+      action: 'create', kind: 'follow-up', text: 'renew the permit', dueAt: Date.parse('2026-07-04T08:00:00Z'),
+    });
+  });
+
+  it('rejects a nonexistent local time and asks for a name when the reference is vague', () => {
+    const spring = Date.parse('2026-03-28T10:00:00Z');
+    expect(parsePersonalRequest('Follow up on the invoice tomorrow at one thirty am.', spring, london)?.action).toBe('clarify');
+    expect(parsePersonalRequest('Remind me to chase this on Monday if I haven’t marked it done.', at, london))
+      .toMatchObject({ action: 'clarify', message: expect.stringContaining('task name') });
+  });
+
+  it('recognizes explicit private list and completion requests', () => {
+    expect(parsePersonalRequest('Show me my open follow-ups.', at, london)).toEqual({ action: 'listFollowUps' });
+    expect(parsePersonalRequest('Mark follow-up chase the invoice as done.', at, london)).toEqual({
+      action: 'completeFollowUp', text: 'chase the invoice',
+    });
+    expect(parsePersonalRequest('Did she mark follow-up chase the invoice done?', at, london)).toBeUndefined();
+  });
+});
+
 const now = Date.parse('2026-11-29T12:00:00Z');
 const zone = 'Europe/London';
 

@@ -7,6 +7,7 @@ struct CompanionNotice: Identifiable, Sendable {
         case leavePlan(String)
         case roomMonitor(String)
         case personalReminder(String)
+        case morningBrief(String)
     }
 
     let id = UUID()
@@ -29,6 +30,9 @@ struct CompanionNotice: Identifiable, Sendable {
         case "personal-reminder":
             guard let reminderID = userInfo["reminderId"] as? String, UUID(uuidString: reminderID) != nil else { return nil }
             destination = .personalReminder(reminderID)
+        case "morning-brief":
+            guard let briefID = userInfo["briefId"] as? String, UUID(uuidString: briefID) != nil else { return nil }
+            destination = .morningBrief(briefID)
         default:
             return nil
         }

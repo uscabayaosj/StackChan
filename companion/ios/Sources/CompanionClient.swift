@@ -218,7 +218,8 @@ struct CompanionClient: Equatable {
     private static let session = makeSession(requestTimeout: 16, resourceTimeout: 20)
     // Leave enough time for the relay to wait for the bridge slot and verify the result.
     private static let smartHomeReadSession = makeSession(requestTimeout: 36, resourceTimeout: 36)
-    private static let smartHomeWriteSession = makeSession(requestTimeout: 44, resourceTimeout: 44)
+    private static let controlSession = makeSession(requestTimeout: 44, resourceTimeout: 44)
+    private static let morningBriefSession = makeSession(requestTimeout: 28, resourceTimeout: 28)
 
     private static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
@@ -267,7 +268,8 @@ struct CompanionClient: Equatable {
         let session: URLSession
         switch (path, method) {
         case ("smart-home", "GET"): session = Self.smartHomeReadSession
-        case ("smart-home", "POST"): session = Self.smartHomeWriteSession
+        case ("smart-home", "POST"), ("routines/run", "POST"): session = Self.controlSession
+        case ("morning-brief", "POST"): session = Self.morningBriefSession
         default: session = Self.session
         }
         let (data, response) = try await session.data(for: request)

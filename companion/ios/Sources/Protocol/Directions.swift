@@ -32,7 +32,7 @@ struct RoutePoint: Equatable {
 }
 
 struct CompanionRoute: Decodable, Identifiable {
-    enum Mode: String, Decodable {
+    enum Mode: String, Codable, CaseIterable {
         case walk, cycle, drive, transit
 
         var label: String {

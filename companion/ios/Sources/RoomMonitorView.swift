@@ -18,6 +18,12 @@ struct RoomMonitorView: View {
             } else if let room = resource.value {
                 latestReading(room.samples.max { $0.at < $1.at })
                 temperatureHistory(room.samples)
+                Section {
+                    NavigationLink { RoomHistoryView(device: device) } label: {
+                        Label("Room History", systemImage: "chart.xyaxis.line")
+                    }
+                }
+                .listRowBackground(SaoirseTheme.surface)
                 alertSection(room.rule)
             } else if resource.problem == nil {
                 Section { ProgressView("Loading room readings…") }.listRowBackground(SaoirseTheme.surface)

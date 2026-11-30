@@ -53,6 +53,8 @@ private struct CompanionTabs: View {
                 noticeSheet(RoomMonitorView(device: device, notifiedRuleID: ruleID))
             case .personalReminder(let reminderID):
                 noticeSheet(PersonalItemsView(device: device, notifiedReminderID: reminderID))
+            case .morningBrief(let briefID):
+                noticeSheet(MorningBriefView(device: device, notifiedBriefID: briefID))
             }
         }
         .onChange(of: notifications.openedNotice?.id, initial: true) {
@@ -166,6 +168,8 @@ struct ControlView: View {
                         .id(device.pairing)
                 }
                 VStack(spacing: 0) {
+                    featureLink("Assistant", icon: "sparkles", destination: AssistantView(device: device))
+                    Divider().padding(.horizontal, 14)
                     featureLink("Bus Watch", icon: "bus", destination: BusWatchView(device: device))
                     Divider().padding(.horizontal, 14)
                     featureLink("Leave on Time", icon: "calendar.badge.clock", destination: LeavePlanView(device: device))
