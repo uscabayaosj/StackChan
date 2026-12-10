@@ -1,0 +1,138 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,7 +2,7 @@
+ # CMakeLists in this exact order for cmake to work correctly
+ cmake_minimum_required(VERSION 3.16)
+ 
+-set(PROJECT_VER "1.6.32")
++set(PROJECT_VER "1.6.33")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+ 
+ # Add this line to disable the specific warning
+diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+--- a/main/stackchan/avatar/skins/saoirse/saoirse.cpp
++++ b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+@@ -303,7 +303,13 @@
+             return;
+         }
+ 
+-        _layer = lv_obj_create(avatar.getPanel()->get());
++        // Keep the edges covered by the same artwork when the face shifts by a few pixels.
++        _backdrop = lv_image_create(avatar.getPanel()->get());
++        lv_obj_remove_flag(_backdrop, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_set_size(_backdrop, kScreenWidth, kScreenHeight);
++        lv_image_set_src(_backdrop, &_images[plush::Background]);
++
++        _layer = lv_obj_create(_backdrop);
+         lv_obj_remove_style_all(_layer);
+         lv_obj_remove_flag(_layer, LV_OBJ_FLAG_CLICKABLE);
+         lv_obj_remove_flag(_layer, LV_OBJ_FLAG_SCROLLABLE);
+@@ -343,7 +349,7 @@
+     ~PlushFace()
+     {
+         if (_timer) lv_timer_delete(_timer);
+-        if (_layer) lv_obj_delete(_layer);
++        if (_backdrop) lv_obj_delete(_backdrop);
+     }
+ 
+     bool ready() const { return _layer != nullptr; }
+@@ -354,6 +360,7 @@
+         if (!_layer) return;
+         if (!_left_glow.widget) {
+             lv_timer_pause(_timer);
++            lv_obj_set_pos(_layer, 0, 0);
+             lv_obj_add_flag(_status, LV_OBJ_FLAG_HIDDEN);
+             makeSlot(_left_glow, FarewellLeftGlow);
+             makeSlot(_right_glow, FarewellRightGlow);
+@@ -408,6 +415,24 @@
+ private:
+     static constexpr const char* kTag = "SaoirsePlush";
+     static constexpr uint32_t kPetCooldownMs = 2300;
++    static constexpr uint32_t kStandbyIntervalMs = 15000;
++    static constexpr lv_point_t kStandbyOffsets[] = {{3, 2}, {0, 3}, {-3, 1}, {-2, -3}, {2, -2}};
++
++    struct StandbyFrame {
++        uint32_t until_ms;
++        plush::Frame eyes;
++        plush::Frame mouth;
++    };
++
++    static constexpr StandbyFrame kSnoreFrames[] = {
++        {264, plush::SoftEyes, plush::Frown},
++        {528, plush::Blink, plush::Hidden},
++        {792, plush::Blink, plush::Smile},
++        {1122, plush::Blink, plush::GiggleMouth},
++        {1386, plush::Blink, plush::Smile},
++        {1716, plush::Blink, plush::Hidden},
++        {1980, plush::SoftEyes, plush::Hidden},
++    };
+ 
+     struct ImageSlot {
+         lv_obj_t* widget = nullptr;
+@@ -527,6 +552,37 @@
+         if (gaze.x > 7) return plush::GlanceRight;
+         if (gaze.y < -4) return plush::GlanceUp;
+         return plush::Hidden;
++    }
++
++    void updateStandby(bool standby, plush::Frame& eyes, plush::Frame& mouth)
++    {
++        const auto now = lv_tick_get();
++        if (!standby) {
++            _last_snore_ms = now;
++            if (_standby_offset >= 0) {
++                _standby_offset = -1;
++                lv_obj_set_pos(_layer, 0, 0);
++            }
++            return;
++        }
++
++        if (now - _last_snore_ms >= kStandbyIntervalMs) {
++            _last_snore_ms = now;
++            if (_standby_offset < 0) ESP_LOGI(kTag, "Standby snore started");
++            _standby_offset = (_standby_offset + 1) % static_cast<int>(std::size(kStandbyOffsets));
++            const auto& offset = kStandbyOffsets[_standby_offset];
++            lv_obj_set_pos(_layer, offset.x, offset.y);
++        }
++        if (_standby_offset < 0) return;
++
++        const auto age = now - _last_snore_ms;
++        for (const auto& frame : kSnoreFrames) {
++            if (age < frame.until_ms) {
++                eyes = frame.eyes;
++                mouth = frame.mouth;
++                break;
++            }
++        }
+     }
+ 
+     void update()
+@@ -578,6 +634,10 @@
+             }
+         }
+ 
++        const bool standby = activity == ConversationActivity::Idle && hal_bridge::is_xiaozhi_idle() &&
++            !_pet_started && !_avatar.isModifyLocked() && lv_obj_is_visible(_layer) &&
++            lv_obj_has_flag(_avatar._shutter_layer, LV_OBJ_FLAG_HIDDEN);
++        updateStandby(standby, eyes, mouth);
+         updatePet(activity, eyes, mouth);
+         show(_head, head);
+         show(_eyes, eyes);
+@@ -599,6 +659,7 @@
+     SaoirseAvatar& _avatar;
+     std::shared_ptr<uint8_t> _pixels;
+     std::array<lv_image_dsc_t, plush::FrameCount> _images{};
++    lv_obj_t* _backdrop = nullptr;
+     lv_obj_t* _layer = nullptr;
+     lv_obj_t* _status = nullptr;
+     lv_timer_t* _timer = nullptr;
+@@ -608,6 +669,8 @@
+     ImageSlot _left_cheek, _right_cheek, _heart;
+     uint32_t _pet_since = 0;
+     bool _pet_started = false;
++    uint32_t _last_snore_ms = lv_tick_get();
++    int _standby_offset = -1;
+     ConversationActivity _activity = ConversationActivity::Idle;
+     unsigned _speech_frames = 0;
+     uint32_t _last_emphasis = 0;

@@ -107,6 +107,8 @@ patch --dry-run -p1 < /path/to/saoirse-shutdown.patch
 patch -p1 < /path/to/saoirse-shutdown.patch
 patch --dry-run -p1 < /path/to/saoirse-climate-telemetry.patch
 patch -p1 < /path/to/saoirse-climate-telemetry.patch
+patch --dry-run -p1 < /path/to/saoirse-standby-animation.patch
+patch -p1 < /path/to/saoirse-standby-animation.patch
 cp /path/to/plush-face/saoirse_plush.bin main/assets/
 cp /path/to/plush-face/saoirse_card_portrait.rgb565 main/assets/
 cp /path/to/plush-face/saoirse_goodbye.s16 main/assets/
@@ -129,6 +131,8 @@ Firmware 1.6.29 gives weather, transit, directions, definitions, calendar, remin
 Firmware 1.6.30 adds Saoirse’s goodbye to the side power button and automatic idle shutdown. Hold the power button next to USB-C until the farewell starts, then release it. Saoirse smiles, speaks “bye-bye” as the headset and side lights pulse blue, then closes her eyes and fades to black. The 24 kHz mono farewell is embedded in the app and plays offline. The firmware then asks the AXP2101 to power off.
 
 The [climate telemetry patch](firmware/saoirse-climate-telemetry.patch) brings the firmware to 1.6.32. After the startup probe or a voice sensor read detects the ENV III on Port A, Saoirse measures room temperature, humidity and pressure about once a minute while idle. Voice sessions and live camera viewing defer sampling. The paired companion check-in sends the readings that succeeded. The relay acknowledges the sample ID after accepting the reading, and a retry reuses that ID for up to one minute. Ask “Read the ENV III sensor” for a fresh spoken and on-screen reading at any time.
+
+Firmware 1.6.33 gives the plush face a little pout and a silent snore about every 15 seconds in AI Agent standby. The face and Standby badge shift a few pixels at each snore to reduce static LCD exposure. Waking or petting Saoirse interrupts the animation.
 
 To regenerate the sprites from the approved [source poses](firmware/plush-face/source.png), run `python3 companion/firmware/plush-face/render.py /path/to/output` with Pillow installed. Copy `saoirse_plush.bin` to `firmware/main/assets/` and `plush_frames.h` to `firmware/main/stackchan/avatar/skins/saoirse/`. To regenerate the embedded giggle, run `python3 companion/firmware/plush-face/render_giggle.py /path/to/saoirse_giggle.ogg` with FFmpeg and libopus installed.
 
