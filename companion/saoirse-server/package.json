@@ -22,7 +22,7 @@
     "@xmldom/xmldom": "0.9.12",
     "ical.js": "2.2.1",
     "opusscript": "^0.1.1",
-    "ws": "^8.22.0"
+    "ws": "^8.23.2"
   },
   "optionalDependencies": {
     "@discordjs/opus": "^0.10.0"
@@ -30,7 +30,7 @@
   "overrides": {
     "@vercel/queue": {
       "@vercel/oidc": "5.0.0",
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.12"
     }
   },
   "devDependencies": {
