@@ -334,3 +334,37 @@ describe('smart home controls', () => {
     expect(exchange).toHaveBeenCalledWith({ action: 'list', ids: ['light.desk_bulb', 'light.reading_lamp'] }, signal);
   });
 });
+
+describe('bedroom Tapo strip names', () => {
+  const names = ['Heater', 'Spare', 'Fan', 'Desk Lamp'];
+  const strip = names.map((_, i) => ({
+    id: 'switch.smart_wi_fi_power_strip_switch_' + (i + 1), name: 'Bedroom outlet ' + (i + 1),
+  }));
+  const env = { SAOIRSE_HOME_ASSISTANT_DEVICES: JSON.stringify(strip) };
+  it.each(names.map((name, i) => [name, i] as const))('routes %s and keeps old routines working', async (name, i) => {
+    const { id, name: old } = strip[i];
+    const exchange = vi.fn(async (cmd: HomeCommand) => {
+      if (cmd.action === 'list') throw Error();
+      return [{ id: cmd.id, state: cmd.action === 'on' ? 'on' : 'off' }];
+    });
+    const home = HomeControls.fromExchange(env, exchange)!;
+    expect(home.prepareDeviceAction({ name: old, action: 'off' }).id).toBe(id);
+    for (const [phrase, action] of [
+      ['Is the ' + name + ' on?', 'read'], ['Turn on the ' + name, 'on'],
+      ['Switch the ' + name + ' off', 'off'], ['Turn off ' + old, 'off'],
+      ['Turn off plug ' + ['one','two','three','four'][i], 'off'],
+    ]) {
+      await home.speak(parseHomeRequest(phrase)!, signal);
+      expect(exchange).toHaveBeenLastCalledWith({ id, action }, expect.any(AbortSignal));
+    }
+    expect(exchange).toHaveBeenCalledTimes(5);
+  });
+  it('lists the new names and leaves unapproved outlets unreachable', async () => {
+    const exchange = vi.fn(async () => strip.map(({ id }) => ({ id, state: 'off' })));
+    const home = HomeControls.fromExchange(env, exchange)!;
+    expect((await home.list(signal)).map(d => d.name)).toEqual(names);
+    const other = HomeControls.fromExchange(config, exchange)!;
+    await expect(other.speak(parseHomeRequest('Turn on the heater')!, signal)).resolves.toContain('couldn’t match');
+    expect(exchange).toHaveBeenCalledTimes(1);
+  });
+});

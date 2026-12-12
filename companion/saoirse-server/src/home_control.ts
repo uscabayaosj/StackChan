@@ -19,7 +19,7 @@ const deviceNumbers: Record<string, string> = { one: '1', two: '2', three: '3', 
 function alias(value: string): string {
   return value.trim().toLowerCase().replace(/^(?:the|my)\s+/, '').replace(/\s+/g, ' ')
     .replace(/^tapo (?:light(?: bulb)?|bulb)[ -]+(?=(?:(?:number|no\.) |# ?)?(?:one|two|three|four|[1-4])$)/, 'tapo bulb ')
-    .replace(/\b(outlet|bulb) (?:(?:number|no\.) |# ?)?(one|two|three|four|[1-4])$/, (_, device: string, number: string) =>
+    .replace(/\b(outlet|plug|bulb) (?:(?:number|no\.) |# ?)?(one|two|three|four|[1-4])$/, (_, device: string, number: string) =>
       `${device} ${deviceNumbers[number] ?? number}`);
 }
 
@@ -44,7 +44,14 @@ function matchesLightAlias(device: HomeDevice, lookup: { number: string; tapo: b
   return number !== undefined && (deviceNumbers[number] ?? number) === lookup.number;
 }
 
-const homeDeviceWord = /\b(?:lights?|lamp|bulb|outlet|plug|switch)\b/i;
+// The bridge authorizes entity IDs. Only relabel the four known strip endpoints.
+const stripNames = ['Heater', 'Spare', 'Fan', 'Desk Lamp'] as const;
+function stripNumber(id: string): number | undefined {
+  const match = /^switch\.smart_wi_fi_power_strip_switch_([1-4])$/.exec(id);
+  return match ? Number(match[1]) : undefined;
+}
+
+const homeDeviceWord = /^(?:heater|fan|spare)$|\b(?:lights?|lamp|bulb|outlet|plug|switch)\b/i;
 const bareNumber = /^(?:(?:number|no) |# ?)?(?:one|won|two|three|four|[1-4])$/;
 const bareDeviceWord = /^(?:all (?:the )?)?(?:lights?|lamps?|bulbs?|outlets?|plugs?|switch(?:es)?)$/;
 const additionalCommand = /^(?:(?:turn|switch)\s+(?:on|off)\b|(?:turn|switch)\s+.+\s+(?:on|off)$|(?:not|except|but)\b)/;
@@ -164,10 +171,12 @@ function approvedDevices(env: NodeJS.ProcessEnv): HomeDevice[] | undefined {
     const devices: HomeDevice[] = [];
     for (const entry of entries) {
       if (!entry || typeof entry.id !== 'string' || !entityId.test(entry.id) ||
-          typeof entry.name !== 'string' || !entry.name.trim() || entry.name.length > 60 ||
-          devices.some(device => device.id === entry.id || alias(device.name) === alias(entry.name))) return;
+          typeof entry.name !== 'string' || !entry.name.trim() || entry.name.length > 60) return;
+      const number = stripNumber(entry.id);
+      const name = number ? stripNames[number - 1] : entry.name.trim();
+      if (devices.some(device => device.id === entry.id || alias(device.name) === alias(name))) return;
       const type = entry.id.startsWith('light.') ? 'light' : 'switch';
-      devices.push({ id: entry.id, name: entry.name.trim(), type, dimmable: type === 'light' && entry.dimmable === true });
+      devices.push({ id: entry.id, name, type, dimmable: type === 'light' && entry.dimmable === true });
     }
     return devices;
   } catch { return; }
@@ -327,9 +336,16 @@ export class HomeControls {
     return (await this.execute(input, signal))[0];
   }
 
+  private namedDevice(name: string): HomeDevice | undefined {
+    const numbered = /^(?:bedroom )?(?:plug|outlet) ([1-4])$/.exec(name);
+    const matches = this.devices.filter(device => alias(device.name) === name ||
+      (numbered && stripNumber(device.id) === Number(numbered[1])));
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   prepareDeviceAction(step: HomeDeviceAction, voice = false): HomePreparedAction {
     const name = alias(step.name);
-    const exact = this.devices.find(candidate => alias(candidate.name) === name);
+    const exact = this.namedDevice(name);
     const target = voice ? this.matchName(name, true) : exact && { device: exact };
     if (!target) throw new RequestError(404, 'I couldn’t match one of those names. Choose an approved device.');
     if ('ambiguousNumber' in target) {
@@ -388,8 +404,8 @@ export class HomeControls {
 
   private matchName(name: string, namedGroup = false): DeviceMatch | undefined {
     const lookup = numberedLightAlias(name);
-    const exact = this.devices.find(candidate => (!namedGroup || !lookup || candidate.type === 'light') && alias(candidate.name) === name);
-    if (exact && (!namedGroup || !lookup || lookup.tapo)) return { device: exact, source: 'device name' };
+    const exact = this.namedDevice(name);
+    if (exact && (!namedGroup || !lookup || (lookup.tapo && exact.type === 'light'))) return { device: exact, source: 'device name' };
     if (!lookup) return;
     const matches = this.devices.filter(candidate => matchesLightAlias(candidate, lookup));
     if (matches.length > 1) return { ambiguousNumber: lookup.number };
