@@ -55,4 +55,40 @@ describe('personal assistant features', () => {
       leaveRoute: lookup }, now, signal, 'Waterloo Station');
     expect(lookup).not.toHaveBeenCalled();
   });
+
+  it('starts independent brief reads together and gives an explicit origin precedence', async () => {
+    let resolveStart!: (origin: string) => void;
+    const savedOrigin = vi.fn(() => new Promise<string>(resolve => { resolveStart = resolve; }));
+    const next = vi.fn(async () => appointment);
+    const personal = vi.fn(async () => ({ reminders: [] }));
+    const leaveRoute = vi.fn(async () => ({ route, departureAt: now, arrivalAt: now + 1000 }));
+    const deps = { appointment: next, personal, savedOrigin, leaveRoute };
+    const pending = makeMorningBrief(deps, now, signal);
+    expect(next).toHaveBeenCalledOnce();
+    expect(personal).toHaveBeenCalledOnce();
+    expect(savedOrigin).toHaveBeenCalledOnce();
+    resolveStart('Waterloo Station');
+    await pending;
+    expect(leaveRoute).toHaveBeenCalledWith('Waterloo Station', appointment.location, appointment.startAt, expect.any(AbortSignal));
+    await makeMorningBrief(deps, now, signal, 'Brixton Station');
+    expect(savedOrigin).toHaveBeenCalledOnce();
+    expect(leaveRoute).toHaveBeenLastCalledWith('Brixton Station', appointment.location, appointment.startAt, expect.any(AbortSignal));
+  });
+
+  it('keeps the brief when the saved place is unavailable and skips all reads after cancellation', async () => {
+    const deps = {
+      appointment: vi.fn(async () => appointment),
+      savedOrigin: vi.fn(async () => { throw new Error('offline'); }),
+      personal: vi.fn(async () => ({ reminders: [] })),
+      leaveRoute: vi.fn(),
+    };
+    const brief = await makeMorningBrief(deps, now, signal);
+    expect(brief.appointment).toEqual(appointment);
+    expect(brief.notices.join(' ')).toMatch(/saved starting place/);
+    expect(deps.leaveRoute).not.toHaveBeenCalled();
+    await expect(makeMorningBrief(deps, now, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+    expect(deps.personal).toHaveBeenCalledOnce();
+    expect(deps.appointment).toHaveBeenCalledOnce();
+    expect(deps.savedOrigin).toHaveBeenCalledOnce();
+  });
 });

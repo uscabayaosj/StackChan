@@ -78,17 +78,25 @@ export function parseBusRequest(text: string, previous?: Record<string, unknown>
     .replace(/[?.!]+$/, '').trim();
   if (/\b(?:tomorrow|next week|first|last)\b|\b(?:at|after|before)\s+\d/i.test(words)) return;
   const deferred = /\b(?:today at|tonight|later|next (?:day|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|on (?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|don't|don’t|do not|cancel)\b/i;
+  if (deferred.test(words)) return;
   const named = /^(?:please,?\s+)?(?:(?:can|could|would) you\s+)?(?:(?:show me|tell me|check|find|what (?:is|are)|when (?:is|are|does|do|will)|(?:what|when)['’]s)\s+)?(?:the\s+)?(?:(?:next|live|nearest|upcoming)\s+)?(?:(north|south)[\s-]*bound\s+)?(?:(?:route\s+)?([a-z]?\d{1,3})\s+)?bus(?:es)?(?:\s+(?:arrival(?:s)?|departures|times|arrive|arrives|arriving|coming|due))?\s+(?:at|from|for)\s+(.+?)(?:,?\s+please)?$/i.exec(words);
   const previousLocal = previous?.mode === 'bus' && typeof previous.stop === 'string'
     ? resolveElmsRoadStop(previous.stop, {
       letter: typeof previous.letter === 'string' ? previous.letter : undefined,
       direction: typeof previous.direction === 'string' ? previous.direction : undefined,
-      fallbackLetter: 'C',
     })
     : undefined;
   const corrected = /^(?:i (?:said|meant)|no|actually|okay|ok|yes|sorry)[\s,.:!?"“”]+(.+)$/i.exec(words);
-  const target = named?.[3] ?? corrected?.[1] ?? (previousLocal && previousLocal !== 'ambiguous' ? words : undefined);
-  if (target && !deferred.test(words)) {
+  let target = named?.[3] ?? corrected?.[1];
+  if (!target && previousLocal && previousLocal !== 'ambiguous') {
+    const change = /^(?:(?:and|what about|how about)\s+)?(?:the\s+)?(stop (?:[a-z]{1,2}|cee|see|sea|jay)|(?:north|south)[\s-]*bound|other (?:way|direction))(?:,?\s+please)?$/i.exec(words);
+    target = words;
+    if (change) {
+      const indicator = /^other /i.test(change[1]) ? (previousLocal.letter === 'C' ? 'southbound' : 'northbound') : change[1];
+      target = ELMS_ROAD + ' ' + indicator;
+    }
+  }
+  if (target) {
     const toward = /[, ]+towards?\s+(.+)$/i.exec(target);
     const place = toward ? target.slice(0, toward.index) : target;
     const route = /[, ]+(?:(?:for|on)\s+)?(?:route|line)\s+([a-z]?\d{1,3})$/i.exec(place);
@@ -100,8 +108,9 @@ export function parseBusRequest(text: string, previous?: Record<string, unknown>
     });
     if (resolved && resolved !== 'ambiguous') {
       const line = named?.[2] ?? route?.[1] ?? (previousLocal && !named && typeof previous?.route === 'string' ? previous.route : undefined);
-      const destination = resolved.direction ?? (previousLocal && !named && typeof previous?.direction === 'string'
-        ? previous.direction : undefined);
+      // Keep the route, but the old destination may exclude every bus on the new platform.
+      const destination = resolved.direction ?? (!named && previousLocal && previousLocal !== 'ambiguous' &&
+        previousLocal.letter === resolved.letter ? previousLocal.direction : undefined);
       return { mode: 'bus', stop: ELMS_ROAD, letter: resolved.letter,
         ...(line ? { route: line } : {}), ...(destination ? { direction: destination } : {}) };
     }
@@ -119,9 +128,5 @@ export function parseBusRequest(text: string, previous?: Record<string, unknown>
   const letter = /^(?:(?:and|what about|how about)\s+)?stop\s+([a-z]{1,2}|cee|see|sea|jay)$/i.exec(words);
   if (route) return { ...previous, route: route[1] };
   if (direction) return { ...previous, direction: direction[1] };
-  if (letter && previousLocal && previousLocal !== 'ambiguous') {
-    const localLetter = spokenLocalLetter(letter[1]);
-    if (localLetter) return { ...previous, stop: ELMS_ROAD, letter: localLetter };
-  }
   if (letter && letter[1].length <= 2) return { ...previous, letter: letter[1] };
 }

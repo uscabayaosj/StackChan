@@ -101,6 +101,25 @@ export class PersonalTasks {
     return { notes: notes as PersonalNote[], reminders: (reminders as StoredReminder[]).map(row => reminderView(row, now)) };
   }
 
+  // Voice reads one item and uses the second only to indicate there are more.
+  async latestNotes(): Promise<PersonalNote[]> {
+    const rows = await this.sql`SELECT id, text, created_at::float8 AS "createdAt", updated_at::float8 AS "updatedAt"
+      FROM companion_notes WHERE owner = ${this.owner} ORDER BY updated_at DESC, id LIMIT 2`;
+    return rows as PersonalNote[];
+  }
+
+  async pendingReminders(limit: 2 | 8): Promise<PersonalReminder[]> {
+    const now = Date.now();
+    // Apply reminderView's delivery windows before LIMIT so failed jobs cannot displace live ones.
+    const rows = await this.sql`SELECT id, text, due_at::float8 AS "dueAt", created_at::float8 AS "createdAt",
+      state, claimed_at::float8 AS "claimedAt" FROM companion_reminders WHERE owner = ${this.owner}
+        AND ((state = 'scheduled' AND due_at > ${now - NOTIFICATION_WINDOW_MS})
+          OR (state = 'sending' AND claimed_at > ${now - DELIVERY_TIMEOUT_MS})
+          OR state = 'reminded')
+      ORDER BY (state IN ('scheduled','sending')) DESC, due_at ASC, id LIMIT ${limit}`;
+    return (rows as StoredReminder[]).map(row => reminderView(row, now));
+  }
+
   private itemLimitLock() {
     return this.sql`SELECT pg_advisory_xact_lock(hashtextextended(${'saoirse-personal:' + this.owner}, 0))`;
   }

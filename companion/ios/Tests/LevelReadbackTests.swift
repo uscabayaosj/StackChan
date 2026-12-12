@@ -46,9 +46,33 @@ enum LevelReadbackTests {
         let offline = try snapshot(#"{"online":false,"lastSeen":145,"volume":null,"brightness":60}"#)
         precondition(readback.accept(offline, requestedAt: readback.revision))
         precondition(readback.status?.online == false && readback.status?.brightness == 60)
+
+        // Cache-only heartbeats can be newer than the database snapshot returned after expiry.
+        // Go straight from live to the fallback, without seeing the cache's brief offline state.
+        readback.reset(to: external)
+        let fallback = try snapshot(#"{"online":false,"lastSeen":110,"volume":37,"brightness":100,"directionsId":"route-two"}"#)
+        precondition(readback.accept(fallback, requestedAt: readback.revision))
+        precondition(readback.status?.online == false && readback.status?.directionsId == "route-two")
+        precondition(readback.status?.lastSeen == external.lastSeen)
+        precondition(readback.status?.volume == 41 && readback.status?.brightness == 0)
+        precondition(!readback.accept(initial, requestedAt: readback.revision))
+        precondition(readback.status?.online == false)
+        let neverPersisted = try snapshot(#"{"online":false,"lastSeen":null}"#)
+        precondition(readback.accept(neverPersisted, requestedAt: readback.revision))
+        precondition(readback.status?.lastSeen == external.lastSeen && readback.status?.directionsId == nil)
+        precondition(readback.accept(partial, requestedAt: readback.revision))
+        precondition(readback.status?.online == true && readback.status?.brightness == 60)
         let oldPair = readback.revision
         readback.reset(to: nil)
+        precondition(!readback.accept(fallback, requestedAt: oldPair))
         precondition(!readback.accept(external, requestedAt: oldPair) && readback.status == nil)
-        print("Speaker and display readback regression checks passed.")
+
+        var schedule = StatusPollSchedule()
+        precondition(schedule.nextDelay(failed: false) == .seconds(4))
+        let retries = (0..<5).map { _ in schedule.nextDelay(failed: true) }
+        precondition(retries == [.seconds(4), .seconds(8), .seconds(16), .seconds(16), .seconds(16)])
+        precondition(schedule.nextDelay(failed: false) == .seconds(4))
+        precondition(schedule.nextDelay(failed: true) == .seconds(4))
+        print("Speaker, display, offline status and polling regression checks passed.")
     }
 }

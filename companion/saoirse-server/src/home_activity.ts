@@ -22,9 +22,9 @@ export type HomeActivityEntry = HomeActivityInput & { id: string; at: number };
 export class HomeActivity {
   constructor(private readonly sql: NeonQueryFunction<false, false>, private readonly owner: string) {}
 
-  async list(): Promise<HomeActivityEntry[]> {
+  async list(limit: 1 | typeof maxEntries = maxEntries): Promise<HomeActivityEntry[]> {
     const rows = await this.sql`SELECT id, at::float8 AS at, source, action, outcomes FROM companion_home_activity
-      WHERE owner = ${this.owner} AND at >= ${Date.now() - retentionMs} ORDER BY at DESC, id DESC LIMIT ${maxEntries}`;
+      WHERE owner = ${this.owner} AND at >= ${Date.now() - retentionMs} ORDER BY at DESC, id DESC LIMIT ${limit}`;
     return rows as HomeActivityEntry[];
   }
 

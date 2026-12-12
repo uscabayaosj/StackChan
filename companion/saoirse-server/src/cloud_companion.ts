@@ -15,7 +15,7 @@ import { HomeControls, type HomeRequest } from './home_control.js';
 import { HomeBridge } from './home_bridge.js';
 import { HomeRoutines, routineReminderRequest, runRoutine, type HomeRoutine } from './home_routines.js';
 import { HomeActivity, type HomeActivityInput, type HomeActivityOutcome } from './home_activity.js';
-import { AssistantFeatures, makeMorningBrief, readBriefOrigin, speakMorningBrief, type AssistantFeatureRequest } from './assistant_features.js';
+import { AssistantFeatures, makeMorningBrief, readBriefOrigin, speakMorningBrief, type AssistantFeatureRequest, type AssistantFeatureResult } from './assistant_features.js';
 import { RoomHistory } from './room_history.js';
 import { transportTool, type LiveCard } from './live_cards.js';
 import { directionsTool } from './directions_tool.js';
@@ -322,9 +322,7 @@ export class CloudCompanion implements CompanionService {
         ` The first is ${followUps[0].text}. See Follow-ups in the companion for details.`;
     }
     if (request.action === 'list') {
-      const { notes, reminders } = await this.personal.list();
-      const items = request.kind === 'note' ? notes :
-        reminders.filter(item => item.status === 'scheduled' || item.status === 'reminded');
+      const items = request.kind === 'note' ? await this.personal.latestNotes() : await this.personal.pendingReminders(2);
       if (!items.length) return request.kind === 'note' ? 'You have no saved notes.' : 'You have no pending reminders.';
       const first = items[0];
       const due = 'dueAt' in first && first.status === 'scheduled'
@@ -381,21 +379,23 @@ export class CloudCompanion implements CompanionService {
   }
 
   private async generateBrief(origin: string | undefined, signal: AbortSignal) {
-    const startingPlace = origin ?? await this.assistantFeatures.briefOrigin();
     const settings = this.cfg.iCloudCalendar;
     const calendar = settings ? new ICloudCalendar(new ICloudDav(settings, fetch), this.cfg.deviceTz, settings.name) : undefined;
-    const brief = await makeMorningBrief({ appointment: calendar?.nextAppointment.bind(calendar), personal: () => this.personal.list() },
-      Date.now(), signal, startingPlace);
+    const brief = await makeMorningBrief({
+      appointment: calendar?.nextAppointment.bind(calendar),
+      personal: async () => ({ reminders: await this.personal.pendingReminders(8) }),
+      savedOrigin: () => this.assistantFeatures.briefOrigin(),
+    }, Date.now(), signal, origin);
     signal.throwIfAborted();
     await this.assistantFeatures.saveBrief(brief, origin);
     return brief;
   }
 
-  async assistantFeature(request: AssistantFeatureRequest, signal: AbortSignal): Promise<{ reply: string; card?: LiveCard }> {
+  async assistantFeature(request: AssistantFeatureRequest, signal: AbortSignal): Promise<AssistantFeatureResult> {
     switch (request.kind) {
-      case 'room history': return { reply: await this.roomHistory.speak(this.cfg.deviceTz) };
+      case 'room history': return { reply: await this.roomHistory.speak(this.cfg.deviceTz, request) };
       case 'activity': {
-        const [last] = await this.activity.list();
+        const [last] = await this.activity.list(1);
         if (!last) return { reply: 'There are no recorded device or routine actions yet.' };
         const results = last.outcomes.map(step => `${step.target}, ${step.action}, ${step.status}`).slice(0, 5);
         return { reply: `My last action was ${last.action === 'routine run' ? 'a routine' : 'a device command'}. ${results.join('. ')}.` +
@@ -427,7 +427,8 @@ export class CloudCompanion implements CompanionService {
           : await directionsTool(fetch).run({ origin: shortcut.origin, destination: shortcut.destination, mode: shortcut.mode }, signal, display);
         signal.throwIfAborted();
         if (directions) await this.publishDirections(directions).catch(() => console.warn('[companion] shortcut route handoff failed'));
-        return { reply: summary ?? result.replace(/^Error: /, ''), card };
+        return { reply: summary ?? result.replace(/^Error: /, ''), card,
+          busStop: card && shortcut.kind === 'bus' ? shortcut.stop : undefined };
       }
     }
   }

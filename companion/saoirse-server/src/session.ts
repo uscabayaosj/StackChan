@@ -1,6 +1,6 @@
 import { asksForDirections, DIRECTIONS_TOOL, parseDirectionsOrigin, parseDirectionsRequest, type DirectionsQuery } from './directions_tool.js';
 import type { DirectionsRoute } from './directions.js';
-import { parseBusRequest, parseRailRequest } from './transport_request.js';
+import { ELMS_ROAD, parseBusRequest, parseRailRequest } from './transport_request.js';
 import { asksForBusWatch, parseBusWatchRequest, type BusWatchRequest } from './bus_watch_request.js';
 import { parseLeaveOrigin, parseLeaveRequest } from './leave_request.js';
 import { headRequest, wakeGreeting, FACE_SPEAKER, HEAD_ANGLES } from './head_request.js';
@@ -23,8 +23,7 @@ import { RequestError } from './companion.js';
 import { isGroupPowerRequest, parseHomeRequest, type HomeRequest } from './home_control.js';
 import { parsePersonalRequest, resolvePersonalReminderChoice, type PersonalRequest, type ReminderTimeChoice } from './personal_request.js';
 import { parseRoomRequest, type RoomRuleInput } from './room_monitor.js';
-import { parseAssistantFeature, type AssistantFeatureRequest } from './assistant_features.js';
-import { asksForRoomHistory } from './room_history.js';
+import { parseAssistantFeature, type AssistantFeatureRequest, type AssistantFeatureResult } from './assistant_features.js';
 
 export interface SessionSocket {
   sendText(json: object): void;
@@ -42,7 +41,7 @@ export interface SessionDeps {
   personalAction?: (request: PersonalRequest, signal: AbortSignal) => Promise<string>;
   setRoomRule?: (request: RoomRuleInput, signal: AbortSignal) => Promise<string>;
   homeControl?: (request: HomeRequest, signal: AbortSignal) => Promise<string>;
-  assistantFeature?: (request: AssistantFeatureRequest, signal: AbortSignal) => Promise<{ reply: string; card?: LiveCard }>;
+  assistantFeature?: (request: AssistantFeatureRequest, signal: AbortSignal) => Promise<AssistantFeatureResult>;
   config: Config;
   codec: OpusCodec;
   /** Each call gets the turn's signal: aborted on barge-in (`abort`) and when the socket closes. */
@@ -225,6 +224,7 @@ export class Session {
   /** Cancels the in-flight turn's STT/LLM/TTS calls. */
   private turnAbort: AbortController | null = null;
   private running: Promise<void> | null = null;
+  private archiveTail = Promise.resolve();
   private disposed = false;
   private closed = false;
   /** MCP client for the robot's tools (camera, head, lights). */
@@ -261,6 +261,15 @@ export class Session {
   /** Wait for any in-flight processing (used by tests and by the socket close handler). */
   async drain(): Promise<void> {
     while (this.running) await this.running;
+    await this.archiveTail;
+  }
+
+  // The companion pages transcripts by insertion ID. Keep writes in order, but let
+  // the microphone reopen after tts stop even when the previous insert is slow.
+  private queueArchive(at: number, user: string, reply: string): void {
+    this.archiveTail = this.archiveTail
+      .then(() => this.deps.archiveTurn?.(this.sessionId, at, user, reply))
+      .catch(() => this.deps.log('companion could not archive conversation turn'));
   }
 
   dispose(): void {
@@ -421,6 +430,15 @@ export class Session {
     });
   }
 
+  private systemPrompt(now: number): string {
+    const localTime = formatLocalTime(new Date(now), this.deps.config.deviceTz);
+    const { hour, minute } = localHourMinute(new Date(now), this.deps.config.deviceTz);
+    const savedReminders = this.deps.personalAction
+      ? '\nDated reminders use the companion’s saved reminders and can persist across restarts. If a dated reminder reaches general chat, ask for the whole reminder with a date and time so the companion can save it. Use on-device reminders for relative countdowns.'
+      : '';
+    return `${SYSTEM_PROMPT}${savedReminders}${this.deps.persona ? `\nOwner’s persona preferences: ${this.deps.persona}` : ''}\nRobot tools currently available: ${this.mcp.tools.map(tool => tool.name).join(', ') || 'none confirmed yet'}.\n\nCurrent local time: ${localTime} (say it as: ${spokenTime(hour, minute)})`;
+  }
+
   private async process(pcm: Buffer, signal: AbortSignal, stats: { ms: number; peak: number }): Promise<void> {
     const wakeAt = this.wakeDetectedAt;
     const text = await this.deps.transcribe(pcm, signal);
@@ -439,7 +457,7 @@ export class Session {
     const roomRequest = this.deps.setRoomRule && parseRoomRequest(text);
     const homeRequest = this.deps.homeControl && parseHomeRequest(assistantTask ?? text);
     const feature: AssistantFeatureRequest | undefined = this.deps.assistantFeature
-      ? parseAssistantFeature(assistantTask ?? text) ?? (asksForRoomHistory(assistantTask ?? text) ? { kind: 'room history' } : undefined)
+      ? parseAssistantFeature(assistantTask ?? text)
       : undefined;
     const groupPower = homeRequest && isGroupPowerRequest(homeRequest);
     const namedGroup = homeRequest && (homeRequest.action === 'mixed' || 'names' in homeRequest);
@@ -463,12 +481,6 @@ export class Session {
     let busReply = transport?.mode === 'bus' || /\b(?:bus|buses)\b/i.test(text) ||
       (this.lastTransport?.mode === 'bus' && /^(?:(?:and|what about|how about)\s+)?(?:next\s+)?(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend)\b/i.test(text.trim()));
 
-    const localTime = formatLocalTime(new Date(this.deps.now()), this.deps.config.deviceTz);
-    const { hour, minute } = localHourMinute(new Date(this.deps.now()), this.deps.config.deviceTz);
-    const savedReminders = this.deps.personalAction
-      ? '\nDated reminders use the companion’s saved reminders and can persist across restarts. If a dated reminder reaches general chat, ask for the whole reminder with a date and time so the companion can save it. Use on-device reminders for relative countdowns.'
-      : '';
-    const system = `${SYSTEM_PROMPT}${savedReminders}${this.deps.persona ? `\nOwner’s persona preferences: ${this.deps.persona}` : ''}\nRobot tools currently available: ${this.mcp.tools.map(tool => tool.name).join(', ') || 'none confirmed yet'}.\n\nCurrent local time: ${localTime} (say it as: ${spokenTime(hour, minute)})`;
     const acc = new SentenceAccumulator();
     let emotionSent = false;
     let ttsStarted = false;
@@ -494,9 +506,8 @@ export class Session {
       if (!ttsStarted) { this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'start' }); ttsStarted = true; this.state = 'speaking'; }
       this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'sentence_start', text: sentence });
       spoken.push(sentence);
-      // Collect the first clause before starting its audio. Provider stalls inside
-      // ordinary sentences then occur before the speaker starts, and the device
-      // receives its initial playback reserve in a burst. Keep long replies bounded.
+      // Buffer one playback lead (1.8 s) or the entire sentence if shorter.
+      // This absorbs synthesis jitter without waiting for a long sentence to finish.
       const sendFrame = async (frame: Buffer) => {
         if (this.abortRequested || !this.socket.isOpen) return;
         const lead = (playEnd - this.deps.now()) / FRAME_MS;
@@ -515,7 +526,7 @@ export class Session {
         if (this.abortRequested || signal.aborted || !this.socket.isOpen) return;
         if (streaming) { await sendFrame(frame); continue; }
         reserve.push(frame);
-        if (reserve.length >= 120) {
+        if (reserve.length >= MAX_LEAD_FRAMES) {
           for (const ready of reserve) await sendFrame(ready);
           reserve.length = 0;
           streaming = true;
@@ -586,7 +597,10 @@ export class Session {
               if (homeRequest && this.deps.homeControl) return this.deps.homeControl(homeRequest, s);
               if (feature && this.deps.assistantFeature) {
                 const result = await this.deps.assistantFeature(feature, s);
-                if (result.card && !s.aborted) this.sendCard(result.card);
+                s.throwIfAborted();
+                if (result.card) this.sendCard(result.card);
+                // Carry only the public platform into the next turn, never the saved shortcut name.
+                if (result.busStop) this.lastTransport = { mode: 'bus', stop: ELMS_ROAD, letter: result.busStop };
                 return result.reply;
               }
               return 'This control is unavailable on this connection.';
@@ -696,7 +710,7 @@ export class Session {
         const stopKeepAlive = keepSpeaking();
         try {
           full = await callWithDeadline('assistant task', ASSISTANT_DEADLINE_MS, signal, s =>
-            this.workThroughTask(assistantTask, system, assistantCalendar, s, liveLookups, card => {
+            this.workThroughTask(assistantTask, this.systemPrompt(now), assistantCalendar, s, liveLookups, card => {
               // The robot has one overlay. Save the route for when speech ends so another lookup
               // cannot replace it before the listener has time to read the directions.
               if (card.kind === 'directions') assistantDirectionsCard = card;
@@ -799,7 +813,7 @@ export class Session {
           `User message ${index + 1}: ${name} ${outcome}${source ? ` data from ${source}` : ''}.`) ?? []);
       const lookupContext = lookupHistory.length ? `\n\nPast live lookup record (numbered by user message in this conversation context):\n${lookupHistory.join('\n')}` : '';
       const working: ChatMessage[] = [
-        { role: 'system', content: system + lookupContext },
+        { role: 'system', content: this.systemPrompt(now) + lookupContext },
         ...this.history.map(({ liveLookups: _liveLookups, ...message }) => message),
       ];
       let calls: ToolCall[] | null = null;
@@ -989,8 +1003,7 @@ export class Session {
       if (userMessage && liveLookups.length) userMessage.liveLookups = liveLookups;
       if (reply && !calendar && !assistantCalendar && !leaveRequest && !privateUtility) this.history.push({ role: 'assistant', content: reply });
       if (!calendar && !leaveRequest && !privateUtility && userMessage && this.deps.archiveTurn) {
-        try { await this.deps.archiveTurn(this.sessionId, now, text, reply); }
-        catch { this.deps.log('companion could not archive conversation turn'); }
+        this.queueArchive(now, text, reply);
       }
       this.trimHistory();
       this.lastSpeechAt = this.deps.now();

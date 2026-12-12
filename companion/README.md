@@ -12,9 +12,9 @@ Open **Assistant** in the companion to create routines and voice shortcuts, refr
 
 - Say “Turn on bulb one and turn off bulb two” to give each approved device its own action. Saoirse resolves the full request before switching anything.
 - Save a routine with device actions, brightness changes, and reminders for today or tomorrow. Say “Run routine Wind down” to run it.
-- Say “My bus” for Elms Road Stop C. A saved shortcut with that name can point to Stop C or J. Say “Heading home” after saving a route with that name, or say “Shortcut” followed by any saved shortcut name.
+- Say “My bus” for Elms Road Stop C. A saved shortcut with that name can point to Stop C or J. Once Saoirse shows the board, ask “What about the other direction?” to switch platforms. A route number carries over, and Saoirse checks fresh arrivals on the opposite side. Say “Heading home” after saving a route with that name, or say “Shortcut” followed by any saved shortcut name.
 - Say “Morning brief” for your next appointment and reminders, or “Send me my morning brief” for a phone alert. Enter a starting place in the companion to include a live TfL journey. The alert keeps the brief details inside the app.
-- Ask “When does this room get most humid?” for the highest average hour in the available room history. Room history keeps up to 30 days of hourly averages. Use Room Monitoring for a sustained temperature alert.
+- Ask “When does this room get most humid?”, “When was my room coldest over the last 24 hours?” or “When is indoor air pressure lowest over the last 30 days?” Saoirse compares hourly averages by local time. The default is seven days. Each valid sensor reading has equal weight, and at least two different hours of the day are needed. Use Room Monitoring for a sustained temperature alert.
 - Say “Follow up on the invoice on Friday” to save a dated task, or “Complete follow-up the invoice” using its saved title. A date without a time uses 9 a.m. local time. Say “What did you just do?” for the latest device or routine outcome.
 
 Apply [the routines and activity schema](saoirse-server/companion-home-routines.sql) and [the assistant migrations](saoirse-server/migrations) after the base companion schema. The relay role needs read and write access to the five new assistant tables, including the room-history table written by the room-sample trigger.
@@ -109,6 +109,8 @@ patch --dry-run -p1 < /path/to/saoirse-climate-telemetry.patch
 patch -p1 < /path/to/saoirse-climate-telemetry.patch
 patch --dry-run -p1 < /path/to/saoirse-standby-animation.patch
 patch -p1 < /path/to/saoirse-standby-animation.patch
+patch --dry-run -p1 < /path/to/saoirse-companion-poll.patch
+patch -p1 < /path/to/saoirse-companion-poll.patch
 cp /path/to/plush-face/saoirse_plush.bin main/assets/
 cp /path/to/plush-face/saoirse_card_portrait.rgb565 main/assets/
 cp /path/to/plush-face/saoirse_goodbye.s16 main/assets/
@@ -133,6 +135,8 @@ Firmware 1.6.30 adds Saoirse’s goodbye to the side power button and automatic 
 The [climate telemetry patch](firmware/saoirse-climate-telemetry.patch) brings the firmware to 1.6.32. After the startup probe or a voice sensor read detects the ENV III on Port A, Saoirse measures room temperature, humidity and pressure about once a minute while idle. Voice sessions and live camera viewing defer sampling. The paired companion check-in sends the readings that succeeded. The relay acknowledges the sample ID after accepting the reading, and a retry reuses that ID for up to one minute. Ask “Read the ENV III sensor” for a fresh spoken and on-screen reading at any time.
 
 Firmware 1.6.33 gives the plush face a little pout and a silent snore about every 15 seconds in AI Agent standby. The face and Standby badge shift a few pixels at each snore to reduce static LCD exposure. Waking or petting Saoirse interrupts the animation.
+
+The [1.6.34 polling patch](firmware/saoirse-companion-poll.patch) prevents a tight retry loop when a fast, empty response has a missing or malformed delay. It preserves the usual six-second idle delay, accepts numeric delays up to ten seconds, and keeps live camera polling at 180 ms. When a standalone long poll has already waited six seconds, it can continue immediately without a retry header. Run the [host regression test](firmware/companion-poll-test.cpp) with a C++17 compiler and the patched firmware’s `main` directory on the include path.
 
 To regenerate the sprites from the approved [source poses](firmware/plush-face/source.png), run `python3 companion/firmware/plush-face/render.py /path/to/output` with Pillow installed. Copy `saoirse_plush.bin` to `firmware/main/assets/` and `plush_frames.h` to `firmware/main/stackchan/avatar/skins/saoirse/`. To regenerate the embedded giggle, run `python3 companion/firmware/plush-face/render_giggle.py /path/to/saoirse_giggle.ogg` with FFmpeg and libopus installed.
 

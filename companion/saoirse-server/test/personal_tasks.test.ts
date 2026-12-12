@@ -26,6 +26,27 @@ describe('durable personal items', () => {
   beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(now); });
   afterEach(() => vi.useRealTimers());
 
+  it('only reads the requested personal data for voice and applies the brief limit after filtering', async () => {
+    const { sql, transaction, tasks } = setup();
+    sql.mockResolvedValueOnce([{ id, text: 'Pick up batteries', createdAt: now, updatedAt: now }]);
+    expect((await tasks.latestNotes())[0].text).toBe('Pick up batteries');
+    const note = (sql.mock.calls[0][0] as string[]).join('?');
+    expect(note).toContain('FROM companion_notes WHERE owner = ?');
+    expect(note).toContain('LIMIT 2');
+    sql.mockResolvedValueOnce([{ ...reminder(now, 'sending'), claimedAt: now }, reminder(now - minute, 'reminded')]);
+    expect((await tasks.pendingReminders(2)).map(item => item.status)).toEqual(['scheduled', 'reminded']);
+    await tasks.pendingReminders(8);
+    expect(sql).toHaveBeenCalledTimes(3);
+    expect(transaction).not.toHaveBeenCalled();
+    for (const [index, limit] of [[1, 2], [2, 8]]) {
+      const [query, ...bindings] = sql.mock.calls[index];
+      const statement = (query as string[]).join('?');
+      expect(statement).toContain('FROM companion_reminders WHERE owner = ?');
+      expect(statement).not.toContain('companion_notes');
+      expect(bindings).toEqual([owner, now - 15 * minute, now - 30_000, limit]);
+    }
+  });
+
   it('saves notes under the owner without scheduling and refuses invalid input', async () => {
     const { sql, transaction, schedule, tasks } = setup();
     transaction.mockResolvedValueOnce([[], [{ id }]]);

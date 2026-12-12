@@ -67,6 +67,26 @@ it('uses the known local platform for a correction without a letter', () => {
   expect(parseBusRequest(garbledNorthboundCorrection)).toBeUndefined();
 });
 
+it('switches the Elms Road platform without carrying an old destination across the road', () => {
+  const north = parseBusRequest('When is the next 155 bus from Elms Road Stop C towards Stockwell?')!;
+  const south = { mode: 'bus', stop: ELMS_ROAD, letter: 'J', route: '155' };
+  for (const words of ['Stop Jay', 'What about southbound?', 'The other way', 'How about the other direction?',
+    'I meant Elms Road Stop J']) {
+    expect(parseBusRequest(words, north)).toEqual(south);
+  }
+  expect(parseBusRequest('What about northbound?', south)).toEqual({ ...south, letter: 'C' });
+  expect(parseBusRequest('Stop C', north)).toEqual(north);
+  expect(parseBusRequest('I meant Elms Road Stop J towards Clapham', north)).toEqual({ ...south, direction: 'Clapham' });
+  expect(parseBusRequest('The other way')).toBeUndefined();
+  expect(parseBusRequest('The other way', { mode: 'bus', stop: 'Victoria' })).toBeUndefined();
+  expect(parseBusRequest('The other way', { mode: 'bus', stop: ELMS_ROAD })).toBeUndefined();
+});
+
+it.each(['next Monday', 'on Sunday', 'tonight', 'later'])('keeps requests for "%s" off the live board', time => {
+  expect(parseBusRequest(`Buses from Elms Road ${time}`)).toBeUndefined();
+  expect(parseBusRequest(`Buses at Victoria ${time}`)).toBeUndefined();
+});
+
 it('does not remap another stop, future timetable, or unqualified numerical stop to the favorite', () => {
   expect(parseBusRequest('Check bus arrivals at Five Elms Road, Stop C')).toEqual({
     mode: 'bus', stop: 'Five Elms Road, Stop C',

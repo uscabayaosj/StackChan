@@ -1,0 +1,89 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3,5 +3,5 @@
+ cmake_minimum_required(VERSION 3.16)
+
+-set(PROJECT_VER "1.6.33")
++set(PROJECT_VER "1.6.34")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+
+diff --git a/main/hal/companion_relay.cpp b/main/hal/companion_relay.cpp
+--- a/main/hal/companion_relay.cpp
++++ b/main/hal/companion_relay.cpp
+@@ -10,4 +10,5 @@
+ #include "board/stackchan_camera.h"
+ #include "board/stackchan_display.h"
++#include "companion_poll.h"
+ #include "display.h"
+ #include "env_iii.h"
+@@ -73,8 +74,5 @@
+     if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+         strcasecmp(event->header_key, "Retry-After") == 0) {
+-        const char* value = event->header_value;
+-        if (value[0] >= '1' && value[0] <= '9' && value[1] == '\0') {
+-            reply.retrySeconds = value[0] - '0';
+-        }
++        reply.retrySeconds = companion_poll::retrySeconds(event->header_value);
+     }
+     if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+@@ -276,4 +274,5 @@
+             const bool sentClimate = climate && now >= nextClimateSendAt && reportClimate(client, *climate);
+             if (sentClimate) nextClimateSendAt = now + climateRetryUs;
++            const auto pollStarted = esp_timer_get_time();
+             const auto pollResult = esp_http_client_perform(client);
+             // The HTTP client reuses its headers when acknowledging a camera or control command.
+@@ -286,8 +285,8 @@
+             }
+             if (status == 204) {
+-                const auto now = esp_timer_get_time();
+-                if (reply.retrySeconds) {
+-                    vTaskDelay(pdMS_TO_TICKS(now < liveUntil ? 180 : reply.retrySeconds * 1000));
+-                }
++                const auto finished = esp_timer_get_time();
++                const auto delayMs = companion_poll::emptyDelayMs(reply.retrySeconds, finished < liveUntil,
++                                                                  finished - pollStarted);
++                if (delayMs > 0) vTaskDelay(pdMS_TO_TICKS(delayMs));
+                 continue;
+             }
+diff --git a/main/hal/companion_poll.h b/main/hal/companion_poll.h
+new file mode 100644
+--- /dev/null
++++ b/main/hal/companion_poll.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++
++namespace companion_poll {
++
++// Leave time for command delivery within the cloud relay's 12.5 s deadline.
++constexpr int maxRetrySeconds = 10;
++
++inline int retrySeconds(const char* value)
++{
++    if (!value) return 0;
++    while (*value == ' ' || *value == '\t') ++value;
++    int seconds = 0;
++    while (*value >= '0' && *value <= '9') {
++        // Saturate at each digit so even very long headers cannot overflow.
++        seconds = seconds * 10 + (*value++ - '0');
++        if (seconds > maxRetrySeconds) seconds = maxRetrySeconds;
++    }
++    while (*value == ' ' || *value == '\t') ++value;
++    return *value == '\0' ? seconds : 0;
++}
++
++inline int emptyDelayMs(int retry, bool live, int64_t elapsedUs)
++{
++    if (live) return 180;
++    if (retry > 0) return retry * 1000;
++    // A standalone long poll already waited. For fast empty responses with no
++    // usable hint, limit idle polling to the usual six-second cadence.
++    constexpr int idleMs = 6000;
++    if (elapsedUs >= idleMs * 1000) return 0;
++    return idleMs - static_cast<int>(elapsedUs / 1000);
++}
++
++}  // namespace companion_poll

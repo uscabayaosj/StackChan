@@ -12,8 +12,7 @@ import type { BusWatchRequest } from './bus_watch_request.js';
 import type { HomeRequest } from './home_control.js';
 import type { PersonalRequest } from './personal_request.js';
 import type { RoomRuleInput } from './room_monitor.js';
-import type { AssistantFeatureRequest } from './assistant_features.js';
-import type { LiveCard } from './live_cards.js';
+import type { AssistantFeatureRequest, AssistantFeatureResult } from './assistant_features.js';
 
 export type Profile = {
   name: string; backend: 'primary' | 'fallback'; model: string;
@@ -102,7 +101,7 @@ export interface CompanionService {
   personalAction?(request: PersonalRequest, signal: AbortSignal): Promise<string>;
   setRoomRule?(request: RoomRuleInput, signal: AbortSignal): Promise<string>;
   homeControl?(request: HomeRequest, signal: AbortSignal): Promise<string>;
-  assistantFeature?(request: AssistantFeatureRequest, signal: AbortSignal): Promise<{ reply: string; card?: LiveCard }>;
+  assistantFeature?(request: AssistantFeatureRequest, signal: AbortSignal): Promise<AssistantFeatureResult>;
   handle(req: IncomingMessage, res: ServerResponse, path: string): Promise<void>;
 }
 

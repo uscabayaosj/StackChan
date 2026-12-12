@@ -18,7 +18,7 @@ describe('live transport cards', () => {
       const summaries: (string | undefined)[] = [];
       const tool = transportTool(fetchImpl);
       await tool.run(args, signal, (card, summary) => { cards.push(card); summaries.push(summary); });
-      expect(cards[0]).toMatchObject({ kind: 'bus', subtitle: `Stop ${letter}`, items: [{ badge: '2 min', title: 'Example destination' }] });
+      expect(cards[0]).toMatchObject({ kind: 'bus', source: 'TfL', subtitle: `Stop ${letter}`, items: [{ badge: '2 min', title: 'Example destination' }] });
       expect(summaries[0]).toContain(`At Elms Road Stop ${letter}`);
       const empty = transportTool((async () => response([])) as typeof fetch);
       await empty.run(args, signal, (card, summary) => { cards.push(card); summaries.push(summary); });
@@ -26,6 +26,53 @@ describe('live transport cards', () => {
       expect(summaries[1]).toBe(`TfL shows no matching live arrivals at Elms Road Stop ${letter}.`);
     },
   );
+
+  it('reuses only the resolved stop for follow-ups and fetches fresh predictions every time', async () => {
+    let revision = 0;
+    const fetchImpl = vi.fn<typeof fetch>(async input => {
+      const url = String(input);
+      if (url.includes('/Search/')) return response({ matches: [{ id: 'HUBTST', name: 'Example Road' }] });
+      if (url.endsWith('/HUBTST')) return response({ children: [{ id: '490GTEST' }] });
+      if (url.endsWith('/490GTEST')) return response({ children: [
+        { id: '490000000N', stopLetter: 'A' }, { id: '490000000S', stopLetter: 'B' },
+      ] });
+      return response([{ modeName: 'bus', lineName: '50', destinationName: 'South',
+        expectedArrival: new Date(Date.now() + (++revision * 60_000 - 10_000)).toISOString() }]);
+    });
+    const tool = transportTool(fetchImpl);
+    const args = { mode: 'bus', stop: 'Example Road', letter: 'A' };
+    const cards: LiveCard[] = [];
+    const display = (card: LiveCard) => { cards.push(card); };
+    for (const request of [args, { ...args, route: '50' }, { ...args, direction: 'South' }]) {
+      await tool.run(request, signal, display);
+    }
+    expect(cards.map(card => card.items?.[0].badge)).toEqual(['1 min', '2 min', '3 min']);
+    expect(fetchImpl).toHaveBeenCalledTimes(6);
+    expect(fetchImpl.mock.calls.slice(-3).every(([url]) => String(url).endsWith('/490000000N/Arrivals'))).toBe(true);
+    await tool.run({ ...args, letter: 'B' }, signal, display);
+    expect(String(fetchImpl.mock.calls.at(-1)?.[0])).toMatch(/\/490000000S\/Arrivals$/);
+  });
+
+  it('refreshes the stop mapping after expiry and retries failed lookups', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
+    try {
+      const fetchImpl = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(response({ matches: [] }))
+        .mockResolvedValueOnce(response({ matches: [{ id: '490000000N', name: 'Example Road' }] }))
+        .mockResolvedValueOnce(response([]))
+        .mockResolvedValueOnce(response({ matches: [{ id: '490000000S', name: 'Example Road' }] }))
+        .mockResolvedValueOnce(response([]));
+      const tool = transportTool(fetchImpl);
+      const args = { mode: 'bus', stop: 'Example Road' };
+      expect(await tool.run(args, signal)).toContain('Error:');
+      await tool.run(args, signal);
+      clock.mockReturnValue(121_000);
+      await tool.run(args, signal);
+      expect(String(fetchImpl.mock.calls.at(-1)?.[0])).toMatch(/\/490000000S\/Arrivals$/);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it('uses the Tube child of a mixed-mode hub and sorts matching live predictions', async () => {
     const fetchImpl = (async (url: string) => {

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Session, MAX_LEAD_FRAMES, DEVICE_DECODE_QUEUE_FRAMES, TTS_STOP_MARGIN_MS, MAX_TOOL_ROUNDS, LOOP_FILLER, type SessionDeps, type SessionSocket } from '../src/session.js';
 import { loadConfig } from '../src/config.js';
-import { FRAME_BYTES } from '../src/opus.js';
+import { FRAME_BYTES, FRAME_MS } from '../src/opus.js';
 import { SYSTEM_PROMPT } from '../src/persona.js';
 import { createServerTools } from '../src/server_tools.js';
 import { transportTool } from '../src/live_cards.js';
@@ -65,6 +65,26 @@ it('routes paired companion utility turns directly and keeps saved note content 
   expect(chat).not.toHaveBeenCalled();
   expect(archive).not.toHaveBeenCalled();
   expect(history).toHaveLength(0);
+});
+
+it('answers room comparisons through paired readings without chat or transcript storage', async () => {
+  const env = makeEnv();
+  env.deps.transcribe = async () => 'When was this room coldest over the last week?';
+  const chat = vi.spyOn(env.deps, 'chat');
+  const archive = env.deps.archiveTurn = vi.fn();
+  const feature = env.deps.assistantFeature = vi.fn<NonNullable<SessionDeps['assistantFeature']>>(
+    async () => ({ reply: 'The room was coldest around six in the morning.' }));
+  const session = new Session(env.socket, env.deps, 'room');
+  await session.handleText(hello);
+  await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+  utter(session, env);
+  await session.drain();
+  expect(feature).toHaveBeenCalledWith(
+    { kind: 'room history', days: 7, metric: 'temperature', extreme: 'lowest' }, expect.any(AbortSignal));
+  expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'The room was coldest around six in the morning.' }));
+  expect(chat).not.toHaveBeenCalled();
+  expect(archive).not.toHaveBeenCalled();
+  expect(env.logs.join(' ')).not.toContain('coldest');
 });
 
 describe('Private smart-home voice control', () => {
@@ -350,6 +370,28 @@ describe('Bus watch voice commands', () => {
     expect(run).toHaveBeenCalledWith({ mode: 'bus', stop: 'Elms Road / Windmill on the Common', letter: 'C' },
       expect.any(AbortSignal), expect.any(Function));
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it('switches direction after a saved bus shortcut and remembers the live source without recording the shortcut', async () => {
+    const env = makeEnv();
+    const chat = vi.spyOn(env.deps, 'chat');
+    const archive = env.deps.archiveTurn = vi.fn();
+    env.deps.assistantFeature = async () => ({ reply: 'There is a bus at Stop J.', busStop: 'J' });
+    const arrivals = vi.fn<typeof fetch>().mockImplementation(async () => Response.json([]));
+    env.deps.serverTools = [transportTool(arrivals)];
+    const session = new Session(env.socket, env.deps, 'bus-shortcut');
+    await session.handleText(hello);
+    for (const words of ['Shortcut Office commute', 'What about the other direction?', 'Where did you get those bus times?']) {
+      env.deps.transcribe = async () => words;
+      env.advance(1_000);
+      await session.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+      utter(session, env);
+      await session.drain();
+    }
+    expect(arrivals.mock.calls.map(([url]) => String(url))).toEqual(['https://api.tfl.gov.uk/StopPoint/490006520N/Arrivals']);
+    expect(env.sent).toContainEqual(expect.objectContaining({ state: 'sentence_start', text: 'Yes, I checked TfL for that departure information.' }));
+    expect(chat).not.toHaveBeenCalled();
+    expect(JSON.stringify([archive.mock.calls, env.logs])).not.toContain('Office commute');
   });
 
   it('uses the Stop C TfL endpoint for a named northbound arrival and short spoken corrections', async () => {
@@ -744,6 +786,41 @@ describe('Session', () => {
     expect(env.sent.length).toBe(before); // nothing new: guard active (clock did not advance past 1.5 s)
   });
 
+  it('listens during a slow transcript write, preserves write order and drains both turns after a failure', async () => {
+    const env = makeEnv();
+    let finishFirst!: () => void;
+    const pending = new Promise<void>(resolve => { finishFirst = resolve; });
+    const archive = env.deps.archiveTurn = vi.fn<NonNullable<SessionDeps['archiveTurn']>>()
+      .mockImplementationOnce(async () => { await pending; throw new Error('private database details'); })
+      .mockResolvedValue(undefined);
+    const s = new Session(env.socket, env.deps, 'aa:bb');
+    const listen = JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' });
+    await s.handleText(hello);
+    await s.handleText(listen);
+    utter(s, env);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(env.sent.at(-1)).toMatchObject({ type: 'tts', state: 'stop' });
+    expect(archive).toHaveBeenCalledOnce();
+
+    env.advance(env.deps.config.echoGuardMs + 100);
+    await s.handleText(listen);
+    env.deps.transcribe = async () => 'And in London?';
+    utter(s, env);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(env.sent.filter(message => message.state === 'stop')).toHaveLength(2);
+    expect(archive).toHaveBeenCalledOnce();
+    s.dispose();
+    let drained = false;
+    const drain = s.drain().then(() => { drained = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(drained).toBe(false);
+    finishFirst();
+    await drain;
+    expect(archive.mock.calls.map(call => call[2])).toEqual(['what is the time', 'And in London?']);
+    expect(env.logs).toContain('companion could not archive conversation turn');
+    expect(env.logs.join(' ')).not.toContain('private database details');
+  });
+
   it('closes after idle timeout', async () => {
     const env = makeEnv();
     const s = new Session(env.socket, env.deps, 'aa:bb');
@@ -829,6 +906,27 @@ describe('Session', () => {
     await s.drain();
     expect(env.bins).toHaveLength(2);
     expect(env.binAt[1] - env.binAt[0]).toBe(0);
+  });
+
+  it('starts a long reply with one playback lead and absorbs a mid-stream pause without an underrun', async () => {
+    const env = makeEnv();
+    env.deps.chat = async function* () { yield '[happy] One long sentence.'; };
+    env.deps.synthesize = async function* () {
+      for (let i = 0; i < 90; i++) {
+        if (i === MAX_LEAD_FRAMES) env.advance(950);
+        env.advance(10);
+        yield Buffer.from([9, i]);
+      }
+    };
+    const s = new Session(env.socket, env.deps, 'aa:bb');
+    await s.handleText(hello);
+    await s.handleText(JSON.stringify({ type: 'listen', state: 'start', mode: 'auto' }));
+    utter(s, env);
+    await s.drain();
+    expect(env.binAt[0]).toBe(MAX_LEAD_FRAMES * 10);
+    expect(env.bins.map(b => b[1])).toEqual(Array.from({ length: 90 }, (_, i) => i));
+    expect(env.binAt.every((at, i) => at <= env.binAt[0] + i * FRAME_MS)).toBe(true);
+    expect(env.sentAt.at(-1)).toBe(env.binAt[0] + 90 * FRAME_MS + TTS_STOP_MARGIN_MS);
   });
 
   it('paces from the first frame, not from before the LLM call', async () => {

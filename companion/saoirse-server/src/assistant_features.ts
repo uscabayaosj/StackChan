@@ -4,19 +4,23 @@ import { RequestError } from './companion.js';
 import { validWatchId } from './bus_watch.js';
 import { getLeaveRoute, type DirectionsMode, type DirectionsRoute } from './directions.js';
 import type { LeaveAppointment } from './icloud_calendar.js';
+import type { LiveCard } from './live_cards.js';
+import type { ElmsRoadStopLetter } from './transport_request.js';
 import type { PersonalItems } from './personal_tasks.js';
 import { formatLocalTime } from './clock.js';
+import { parseRoomHistory, type RoomHistoryRequest } from './room_history.js';
 import { parseRoutineRequest } from './home_routines.js';
 
 type Sql = NeonQueryFunction<false, false>;
 type ShortcutAction = { kind: 'bus'; stop: 'C' | 'J' } |
   { kind: 'route'; origin: string; destination: string; mode: DirectionsMode };
 export type VoiceShortcut = ShortcutAction & { id: string; name: string };
+export type AssistantFeatureResult = { reply: string; card?: LiveCard; busStop?: ElmsRoadStopLetter };
 export type AssistantFeatureRequest =
   | { kind: 'shortcut'; name: string }
   | { kind: 'brief'; origin?: string; send: boolean }
   | { kind: 'routine'; name: string }
-  | { kind: 'room history' }
+  | RoomHistoryRequest
   | { kind: 'activity' };
 export type MorningBrief = {
   id: string;
@@ -71,6 +75,7 @@ export function parseAssistantFeature(text: string): AssistantFeatureRequest | u
   if (/^(?:what did you just do|what have you done|show(?: me)? (?:my |the )?activity log|read(?: me)? (?:my |the )?activity log)$/i.test(words)) {
     return { kind: 'activity' };
   }
+  return parseRoomHistory(words);
 }
 
 export class AssistantFeatures {
@@ -152,12 +157,16 @@ export class AssistantFeatures {
 
 type BriefDeps = {
   appointment?: (now: number, signal: AbortSignal) => Promise<LeaveAppointment | null | undefined>;
-  personal: () => Promise<PersonalItems>;
+  personal: () => Promise<Pick<PersonalItems, 'reminders'>>;
+  savedOrigin?: () => Promise<string | undefined>;
   leaveRoute?: typeof getLeaveRoute;
 };
 
 export async function makeMorningBrief(deps: BriefDeps, now: number, signal: AbortSignal, origin?: string): Promise<MorningBrief> {
-  const [calendar, personal] = await Promise.allSettled([deps.appointment?.(now, signal), deps.personal()]);
+  signal.throwIfAborted();
+  const [calendar, personal, start] = await Promise.allSettled([
+    deps.appointment?.(now, signal), deps.personal(), origin ?? (deps.appointment && deps.savedOrigin?.()),
+  ]);
   signal.throwIfAborted();
   const brief: MorningBrief = { id: randomUUID(), generatedAt: now, reminders: [], notices: [] };
   if (!deps.appointment) brief.notices.push('Connect a calendar to include your next appointment.');
@@ -172,13 +181,17 @@ export async function makeMorningBrief(deps: BriefDeps, now: number, signal: Abo
   if (!appointment) return brief;
   if (!appointment.location || /^\s*(?:online|virtual|zoom|teams|video (?:call|meeting)|tbd)\b/i.test(appointment.location) ||
       /\b(?:https?:\/\/|www\.)/i.test(appointment.location)) return brief;
-  if (!origin) {
+  if (start.status === 'rejected') {
+    brief.notices.push('I couldn’t check your saved starting place for travel.');
+    return brief;
+  }
+  if (!start.value) {
     brief.notices.push('Add a starting place in the companion to check travel to your appointment.');
     return brief;
   }
   try {
     const routeSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-    const travel = await (deps.leaveRoute ?? getLeaveRoute)(origin, appointment.location, appointment.startAt, routeSignal);
+    const travel = await (deps.leaveRoute ?? getLeaveRoute)(start.value, appointment.location, appointment.startAt, routeSignal);
     signal.throwIfAborted();
     brief.departure = { leaveAt: travel.departureAt, arrivalAt: travel.arrivalAt, route: travel.route };
     if (travel.arrivalAt > appointment.startAt) brief.notices.push('The live route is currently estimated to arrive after the appointment starts.');

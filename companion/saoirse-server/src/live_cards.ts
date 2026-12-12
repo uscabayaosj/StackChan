@@ -58,6 +58,9 @@ function railAnnouncement(origin: string, callingAt: string, service: RailServic
 }
 
 export function transportTool(fetchImpl: typeof fetch, darwinAuthorization?: string, railDataApiKey?: string): ServerTool {
+  // Follow-ups often change only the line or destination. Remember just the last
+  // resolved set of platforms for this conversation, never the live predictions.
+  let lastStop: { key: string; expires: number; name: string; ids: string[] } | undefined;
   async function json(url: string, signal: AbortSignal, headers?: Record<string, string>) {
     const result = await fetchImpl(url, { signal, headers, redirect: headers ? 'error' : undefined });
     if (!result.ok) throw new Error(`Transport feed returned HTTP ${result.status}`);
@@ -161,51 +164,60 @@ export function transportTool(fetchImpl: typeof fetch, darwinAuthorization?: str
       const localStop = mode === 'bus' && stop.toLowerCase() === ELMS_ROAD.toLowerCase()
         ? elmsRoadStopForLetter(letter)
         : undefined;
-      const direct = /^(?:[0-9][A-Z0-9]{7,14}|HUB[A-Z0-9]{3})$/i.test(stop);
-      const busCode = mode === 'bus' && /^\d{5}$/.test(stop);
-      const key = (name: string) => name.toLowerCase().replace(/['’]/g, '').replace(/\s+(?:underground station|station|bus stop)$/, '').trim();
-      const isBusGroup = (id: string) => mode === 'bus' && id.startsWith('490G');
-      const hasLetter = (entry: { id: string; stopLetter?: string }) => !letter ||
-        (entry.stopLetter?.toLowerCase() || /[a-z]+$/i.exec(entry.id)?.[0]?.toLowerCase()) === letter;
-      const matches: any[] = localStop ? [{ id: localStop.id, name: ELMS_ROAD, stopLetter: localStop.letter }] :
-        direct ? [{ id: stop.toUpperCase(), name: stop }] :
-        busCode ? await (async () => {
-          const result = await json(`${root}/Sms/${stop}`, signal);
-          const stops = Array.isArray(result) ? result : result.stopPoints ?? [result];
-          return stops.filter((item: any) => item.naptanId || item.id)
-            .map((item: any) => ({ id: item.naptanId || item.id, name: item.commonName || stop, stopLetter: item.stopLetter }));
-        })() : (await json(`${root}/Search/${encodeURIComponent(stop)}?modes=${mode}`, signal)).matches ?? [];
-      const exact = matches.filter(m => (mode === 'bus' ? m.name.split('/') : [m.name]).some((name: string) => key(name) === key(stop)));
-      const candidates = (exact.length ? exact : matches).filter(m => m.id.startsWith('HUB') || isBusGroup(m.id) || hasLetter(m));
-      if (busCode && candidates.length === 0) return 'Error: TfL did not resolve that bus code. Ask for the stop name and letter.';
-      if (!candidates.length) return 'Error: TfL could not find that stop. Ask for the exact name or stop code.';
-      if (new Set(candidates.map(x => key(x.name))).size > 1 || candidates.length > 12)
-        return `Several stops match. Ask which one: ${[...new Set(candidates.slice(0, 6).map(x => x.name))].join(', ')}.`;
-      const expand = async (id: string, includeGroups = true): Promise<string[]> => {
-        const hub = await json(`${root}/${encodeURIComponent(id)}`, signal);
-        const prefix = mode === 'tube' ? '940G' : '490';
-        const children: { id: string; stopLetter?: string }[] = (hub.children ?? []).filter((child: any) => child.id?.startsWith(prefix));
-        if (isBusGroup(id) && !children.length) return letter ? [] : [id];
-        return (await Promise.all(children.slice(0, 24).map(child => {
-          if (isBusGroup(child.id)) return includeGroups && child.id !== id ? expand(child.id, false) : [];
-          return hasLetter(child) ? [child.id] : [];
-        }))).flat();
-      };
-      const stopIds = (await Promise.all(candidates.map(({ id }) => id.startsWith('HUB') || isBusGroup(id) ? expand(id) : [id]))).flat();
-      if (!stopIds.length && letter) return 'Error: TfL did not find that stop letter. Ask for the stop code.';
-      const feeds = await Promise.all([...new Set(stopIds)].map(async id => {
+      const cacheKey = JSON.stringify([mode, stop.toLowerCase(), letter]);
+      let board = lastStop;
+      if (!board || board.key !== cacheKey || Date.now() >= board.expires) {
+        const direct = /^(?:[0-9][A-Z0-9]{7,14}|HUB[A-Z0-9]{3})$/i.test(stop);
+        const busCode = mode === 'bus' && /^\d{5}$/.test(stop);
+        const key = (name: string) => name.toLowerCase().replace(/['’]/g, '').replace(/\s+(?:underground station|station|bus stop)$/, '').trim();
+        const isBusGroup = (id: string) => mode === 'bus' && id.startsWith('490G');
+        const hasLetter = (entry: { id: string; stopLetter?: string }) => !letter ||
+          (entry.stopLetter?.toLowerCase() || /[a-z]+$/i.exec(entry.id)?.[0]?.toLowerCase()) === letter;
+        const matches: any[] = localStop ? [{ id: localStop.id, name: ELMS_ROAD, stopLetter: localStop.letter }] :
+          direct ? [{ id: stop.toUpperCase(), name: stop }] :
+          busCode ? await (async () => {
+            const result = await json(`${root}/Sms/${stop}`, signal);
+            const stops = Array.isArray(result) ? result : result.stopPoints ?? [result];
+            return stops.filter((item: any) => item.naptanId || item.id)
+              .map((item: any) => ({ id: item.naptanId || item.id, name: item.commonName || stop, stopLetter: item.stopLetter }));
+          })() : (await json(`${root}/Search/${encodeURIComponent(stop)}?modes=${mode}`, signal)).matches ?? [];
+        const exact = matches.filter(m => (mode === 'bus' ? m.name.split('/') : [m.name]).some((name: string) => key(name) === key(stop)));
+        const candidates = (exact.length ? exact : matches).filter(m => m.id.startsWith('HUB') || isBusGroup(m.id) || hasLetter(m));
+        if (busCode && candidates.length === 0) return 'Error: TfL did not resolve that bus code. Ask for the stop name and letter.';
+        if (!candidates.length) return 'Error: TfL could not find that stop. Ask for the exact name or stop code.';
+        if (new Set(candidates.map(x => key(x.name))).size > 1 || candidates.length > 12)
+          return `Several stops match. Ask which one: ${[...new Set(candidates.slice(0, 6).map(x => x.name))].join(', ')}.`;
+        const expand = async (id: string, includeGroups = true): Promise<string[]> => {
+          const hub = await json(`${root}/${encodeURIComponent(id)}`, signal);
+          const prefix = mode === 'tube' ? '940G' : '490';
+          const children: { id: string; stopLetter?: string }[] = (hub.children ?? []).filter((child: any) => child.id?.startsWith(prefix));
+          if (isBusGroup(id) && !children.length) return letter ? [] : [id];
+          return (await Promise.all(children.slice(0, 24).map(child => {
+            if (isBusGroup(child.id)) return includeGroups && child.id !== id ? expand(child.id, false) : [];
+            return hasLetter(child) ? [child.id] : [];
+          }))).flat();
+        };
+        const ids = (await Promise.all(candidates.map(({ id }) => id.startsWith('HUB') || isBusGroup(id) ? expand(id) : [id]))).flat();
+        if (!ids.length && letter) return 'Error: TfL did not find that stop letter. Ask for the stop code.';
+        if (!ids.length) return 'Error: TfL found no platforms for that transport mode.';
+        board = { key: cacheKey, expires: Date.now() + 120_000, name: candidates[0].name, ids: [...new Set(ids)] };
+      }
+      const feeds = await Promise.all(board.ids.map(async id => {
         const arrivals = await json(`${root}/${encodeURIComponent(id)}/Arrivals`, signal);
         if (!Array.isArray(arrivals)) throw new Error('TfL did not return predictions.');
         return arrivals;
       }));
+      if (!signal.aborted) lastStop = board;
       const now = Date.now();
-      const upcoming = feeds.flat().filter(x => x.modeName === mode && Number.isFinite(Date.parse(x.expectedArrival)) &&
-        Date.parse(x.expectedArrival) >= now - 15_000 &&
+      const predictions = feeds.flat();
+      const upcoming = predictions.filter(x => x?.modeName === mode &&
         (!route || [x.lineId, x.lineName].some(v => typeof v === 'string' && v.toLowerCase() === route)) &&
         (!direction || [x.destinationName, x.towards, x.platformName].some(v => typeof v === 'string' && v.toLowerCase().includes(direction))))
-        .sort((a, b) => Date.parse(a.expectedArrival) - Date.parse(b.expectedArrival))
-        .slice(0, 8).map(x => ({
-          minutes: Math.max(0, Math.ceil((Date.parse(x.expectedArrival) - now) / 60_000)),
+        .map(x => ({ x, arrival: Date.parse(x.expectedArrival) }))
+        .filter(({ arrival }) => arrival >= now - 15_000)
+        .sort((a, b) => a.arrival - b.arrival)
+        .slice(0, 8).map(({ x, arrival }) => ({
+          minutes: Math.max(0, Math.ceil((arrival - now) / 60_000)),
           line: String(x.lineName || 'Bus'),
           destination: String(x.destinationName || x.towards || 'Destination TBC'),
           platform: x.platformName,
@@ -219,9 +231,9 @@ export function transportTool(fetchImpl: typeof fetch, darwinAuthorization?: str
         ? first ? `${localStop ? `At Elms Road Stop ${localStop.letter}, the` : 'The'} ${first.line} to ${first.destination} is ${first.minutes ? `due in ${first.minutes} minute${first.minutes === 1 ? '' : 's'}` : 'due now'}.`
           : `TfL shows no matching live arrivals${localStop ? ` at Elms Road Stop ${localStop.letter}` : ''}.`
         : undefined;
-      const stationName = String(feeds.flat().find(x => x.stationName)?.stationName || candidates[0].name);
+      const stationName = String(predictions.find(x => x?.stationName)?.stationName || board.name);
       return show({ kind: mode === 'bus' ? 'bus' : 'tube', ...(letter ? { subtitle: `Stop ${letter.toUpperCase()}` } : {}),
-        title: stationName.replace(/\s+(?:Underground Station|Rail Station|Bus Stop)$/i, ''), source: 'TfL live',
+        title: stationName.replace(/\s+(?:Underground Station|Rail Station|Bus Stop)$/i, ''), source: 'TfL',
         rows: rows.length ? rows : ['No matching live predictions reported'],
         items: items.length ? items : [{ title: 'No matching live arrivals' }] }, summary);
     },

@@ -82,7 +82,7 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 struct RobotStatus: Decodable {
-    let online: Bool
+    var online: Bool
     let lastSeen: Date?
     var volume: Int?
     var brightness: Int?
@@ -116,7 +116,14 @@ struct RobotReadback {
     @discardableResult
     mutating func accept(_ current: RobotStatus, requestedAt revision: Int) -> Bool {
         guard revision == self.revision else { return false }
-        if let seen = current.lastSeen, let prior = status?.lastSeen, seen < prior { return false }
+        if let prior = status?.lastSeen, (current.lastSeen ?? .distantPast) < prior {
+            // Idle heartbeats only advance the relay's cache. When it expires the
+            // database can have older levels, but reachability and routes are fresh.
+            guard !current.online else { return false }
+            status?.online = false
+            status?.directionsId = current.directionsId
+            return true
+        }
         status = current
         return true
     }
@@ -133,6 +140,21 @@ struct RobotReadback {
             if report.directionsId == nil { report.directionsId = status?.directionsId }
             accept(report, requestedAt: revision)
         }
+    }
+}
+
+struct StatusPollSchedule {
+    private var retrySeconds = 4
+
+    mutating func nextDelay(failed: Bool) -> Duration {
+        // A reachable relay can still deliver routes while the robot is offline.
+        guard failed else {
+            retrySeconds = 4
+            return .seconds(4)
+        }
+        let delay = retrySeconds
+        retrySeconds = min(16, retrySeconds * 2)
+        return .seconds(delay)
     }
 }
 
@@ -353,21 +375,26 @@ final class CompanionState {
 
     func monitor(onStatus: (RobotStatus) async -> Void) async {
         guard let client else { return }
+        var schedule = StatusPollSchedule()
         while !Task.isCancelled && self.client == client {
             let revision = readback.revision
+            var failed = false
             do {
                 let current: RobotStatus = try await client.get("status")
                 try Task.checkCancellation()
                 guard self.client == client else { return }
-                if readback.accept(current, requestedAt: revision) {
+                if readback.accept(current, requestedAt: revision), let accepted = readback.status {
                     connectionProblem = nil
-                    await onStatus(current)
+                    await onStatus(accepted)
                 }
             } catch {
                 guard !Task.isCancelled, self.client == client else { return }
-                if revision == readback.revision { connectionProblem = error.localizedDescription }
+                if revision == readback.revision {
+                    failed = true
+                    connectionProblem = error.localizedDescription
+                }
             }
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: schedule.nextDelay(failed: failed))
         }
     }
 }
