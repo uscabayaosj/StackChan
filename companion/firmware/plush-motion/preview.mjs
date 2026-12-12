@@ -12,8 +12,8 @@ const W = 320,
   H = 240,
   count = 379;
 
-async function track(name) {
-  const raw = await readFile(join(capture, name, 'frames.rgb565'));
+async function track(name, folder = capture) {
+  const raw = await readFile(join(folder, name, 'frames.rgb565'));
   if (raw.length !== W * H * 2 * count) throw Error('Unexpected frame count');
   const blocks = [];
   const stride = 2 * W * H;
@@ -45,6 +45,12 @@ const [before, after, template] = await Promise.all([
   track('candidate'),
   readFile(join(root, 'compare.html'), 'utf8'),
 ]);
-const html = template.replace('/* CAPTURES */', () => JSON.stringify([before, after]));
 await mkdir(join(root, 'preview'), { recursive: true });
-await writeFile(join(root, 'preview', 'Saoirse.html'), html);
+async function viewer(file, original, blinkReview = false) {
+  const html = template
+    .replace('/* CAPTURES */', () => JSON.stringify([original, after]))
+    .replace('const blinkReview = false;', `const blinkReview = ${blinkReview};`);
+  await writeFile(join(root, 'preview', file), html);
+}
+await viewer('Saoirse.html', before);
+if (process.argv[3]) await viewer('Blink.html', await track('candidate', process.argv[3]), true);

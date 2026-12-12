@@ -81,16 +81,53 @@ def expected(name, roi):
     return b"".join(atlas[p + i * w * 2 : p + i * w * 2 + W * 2] for i in range(H))
 
 
-eyes = (102, 87, 44, 29)  # left eye above the cheek and mouth overlays
+eyes = (102, 86, 49, 30)  # include margins above the cheek and mouth overlays
 mouth = (140, 116, 40, 29)  # avoid mic overlap on last row
 mic = (104, 145, 48, 30)
 
 
 def is_tile(buf, n, roi, name):
-    for window in [eyes, (174, 87, 44, 29)] if roi == eyes else [roi]:
+    for window in [eyes, (172, 86, 49, 30)] if roi == eyes else [roi]:
         got = region(buf, n, *window)
         target = expected(name, window)
+        if buf is new and name in {"Blink", "ListeningBlink", "ReplyEyes", "ReplyBlink", "GiggleEyes"}:
+            # Only the light fabric is blended. Every ink pixel in either
+            # image must match, including any remnant of the raised eyes.
+            for i, (a, b) in enumerate(zip(array.array("H", got), array.array("H", target))):
+                if min(a, b) >> 11 < 24:
+                    assert a == b, ("eye detail", n, window, name, i)
+            continue
         assert got == target, (n, window, name, sum(a != b for a, b in zip(got, target)))
+
+
+def check_blink(reference, frames, centres, radius, bottom=130):
+    # Check the full 128-pixel strip, independent of the renderer's crop.
+    # Blush moves below y=115 during a giggle. Speech has its own mouth tile.
+    strip = (96, 84, 128, bottom - 84)
+    base = array.array("H", region(new, reference, *strip))
+    for n in frames:
+        current = array.array("H", region(new, n, *strip))
+        changed = [0, 0]
+        for i, (a, b) in enumerate(zip(base, current)):
+            if a == b:
+                continue
+            x, y = 96 + i % 128, 84 + i // 128
+            if 140 <= x < 180 and y >= 116:
+                continue
+            side = int(x >= 160)
+            cx, cy = centres[side]
+            assert (x - cx) ** 2 + (y - cy) ** 2 < radius**2, ("fabric changed", reference, n, x, y)
+            changed[side] += 1
+        assert min(changed) > 50, ("missing eye movement", n, changed)
+
+
+neutral = ((122, 113), (196, 113))
+check_blink(45, [46, 47, 48], neutral, 12)
+check_blink(176, [172, 173, 174, 177, 178, 179], neutral, 12)
+check_blink(268, [269, 270], ((120, 111), (195, 109)), 14)
+check_blink(327, [328, 329], ((124, 111), (199, 114)), 12)
+check_blink(355, [356, 357, 364, 365, 366], neutral, 12, bottom=116)
+print("PASS both eyes move with zero fabric changes outside the lids in 18 blink and giggle frames")
 
 
 for n, y in [
@@ -155,12 +192,26 @@ for n in [48, 174, 177, 178, 179]:
 is_tile(old, 74, eyes, "GlanceLeft")
 print("PASS eased reopening, second blink and held-glance release")
 for n in range(255, 260):
-    is_tile(new, n, eyes, "GlanceLeft")
+    # The speaker cue shares the standby gaze. Check both pupils and the
+    # tilted fabric across the entire strip, including the old crop edges.
+    strip = (96, 84, 128, 46)
+    gaze = array.array("H", expected("GlanceLeft", strip))
+    base = array.array("H", expected("Background", strip))
+    head = array.array("H", expected("ListeningHead", strip))
+    actual = array.array("H", region(new, n, *strip))
+    for i, pixel in enumerate(actual):
+        x, y = 96 + i % 128, 84 + i // 128
+        cx, cy = (120, 111) if x < 160 else (195, 109)
+        pupil = (x - cx) ** 2 + (y - cy) ** 2 <= 12**2
+        target = gaze[i] if pupil or gaze[i] != base[i] else head[i]
+        assert pixel == target, ("speaker glance", n, x, y)
     is_tile(old, n, eyes, "ListeningHead")
 for n in [260, 261, 267, 268, 271]:
     is_tile(new, n, eyes, "ListeningHead")
 for n in [269, 270]:
     is_tile(new, n, eyes, "ListeningBlink")
+for n in [328, 329]:
+    is_tile(new, n, eyes, "ReplyBlink")
 for n in range(283, 301):
     is_tile(new, n, eyes, "ThinkingHead")
 for n in range(301, 310):

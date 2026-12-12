@@ -282,6 +282,7 @@
     </footer>
   </main>
   <script type="module">
+    const blinkReview = false;
     const streams = [
       /* CAPTURES */
     ].flat();
@@ -360,15 +361,27 @@
       };
     }
     async function init() {
+      if (blinkReview) {
+        document.title = 'Saoirse · Blink comparison';
+        $('header span').textContent = 'Blink comparison';
+        const captions = document.querySelectorAll('figcaption');
+        captions[0].innerHTML = '<i></i>Before fix<small>1.6.35</small>';
+        captions[1].innerHTML = '<i></i>Corrected<small>1.6.35</small>';
+        chapters.find((c) => c[1] === 'Blink')[2] =
+          'Watch the fabric around the eyelids on the right. The double blink repeats until you scrub or choose another gesture.';
+      }
       const screens = await Promise.all(
         Array.from(document.querySelectorAll('canvas'), (c, i) => decode(streams[i], c)),
       );
-      let ms = 0,
+      const blinkStart = 165 * 66, blinkEnd = 186 * 66;
+      let loopBlink = blinkReview,
+        ms = blinkReview ? blinkStart : 0,
         last = 0,
-        rate = 1,
+        rate = blinkReview ? 0.25 : 1,
         playing = false,
         selected = -1,
         request;
+      speed.textContent = rate + '×';
       function draw() {
         const f = Math.floor(ms / 66);
         for (const screen of screens) screen(f);
@@ -382,7 +395,11 @@
         }
       }
       function step(now) {
-        if (last) ms = (ms + (now - last) * rate) % (379 * 66);
+        if (last) {
+          ms += (now - last) * rate;
+          if (loopBlink) ms = blinkStart + (ms - blinkStart) % (blinkEnd - blinkStart);
+          else ms %= 379 * 66;
+        }
         last = now;
         draw();
         request = requestAnimationFrame(step);
@@ -399,6 +416,7 @@
         const b = document.createElement('button');
         b.textContent = title;
         b.onclick = () => {
+          loopBlink = blinkReview && title === 'Blink';
           ms = f * 66;
           draw();
           run(true);
@@ -409,6 +427,7 @@
       play.onclick = () => run(!playing);
       seek.oninput = () => {
         run(false);
+        loopBlink = false;
         ms = +seek.value * 66;
         draw();
       };

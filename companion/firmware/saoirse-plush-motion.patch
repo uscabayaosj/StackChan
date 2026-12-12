@@ -166,7 +166,7 @@ new file mode 100644
 diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
 --- a/main/stackchan/avatar/skins/saoirse/saoirse.cpp
 +++ b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
-@@ -1,6 +1,8 @@
+@@ -1,10 +1,13 @@
  #include "saoirse.h"
  #include "../default/default.h"
  #include "plush_frames.h"
@@ -175,7 +175,12 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
  #include <hal/board/hal_bridge.h>
  #include <algorithm>
  #include <array>
-@@ -318,8 +320,19 @@
+ #include <cmath>
++#include <cstring>
+ #include <esp_heap_caps.h>
+ #include <esp_log.h>
+ #include <miniz.h>
+@@ -318,8 +321,20 @@
          auto* background = lv_image_create(_layer);
          lv_obj_remove_flag(background, LV_OBJ_FLAG_CLICKABLE);
          lv_image_set_src(background, &_images[plush::Background]);
@@ -191,12 +196,13 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
 +        for (int side = 0; side < 2; ++side) {
 +            auto& slot = _eyes[side];
 +            makeSlot(slot, plush::Blink);
-+            window(slot, plush::Blink, side ? 174 : 102, 87, 44, 40);
++            // Include the leftmost glance (105) and the tilted gaze's feather (148).
++            window(slot, plush::Blink, side ? 174 : 105, kEyeY, 44, 40);
 +        }
          makeSlot(_mouth, plush::ClosedMouth);
          makeSlot(_mic, plush::LowMic);
          makeSlot(_left_cheek, plush::PetBlush);
-@@ -360,6 +373,10 @@
+@@ -360,6 +375,10 @@
          if (!_layer) return;
          if (!_left_glow.widget) {
              lv_timer_pause(_timer);
@@ -207,7 +213,7 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
              lv_obj_set_pos(_layer, 0, 0);
              lv_obj_add_flag(_status, LV_OBJ_FLAG_HIDDEN);
              makeSlot(_left_glow, FarewellLeftGlow);
-@@ -383,7 +400,7 @@
+@@ -383,7 +402,7 @@
          }
 
          show(_head, speaking ? ThinkingHead : Hidden);
@@ -216,7 +222,131 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
          show(_mouth, mouth);
          show(_mic, mic);
          show(_left_glow, glow ? FarewellLeftGlow : Hidden);
-@@ -488,6 +505,16 @@
+@@ -440,6 +459,98 @@
+     };
+
+ #ifdef CONFIG_STACKCHAN_SKIN_SAOIRSE
++    // Some poses have slightly different fabric shading.
++    // Match their surroundings once, before sharing the decoded RGB565 atlas.
++    // Keep the whole bead and lid opaque, then feather the outer two pixels.
++    struct EyePair {
++        int lx, ly, rx, ry;
++
++        int distanceSquared(int x, int y) const
++        {
++            const int dx = x - (x < 160 ? lx : rx);
++            const int dy = y - (x < 160 ? ly : ry);
++            return dx * dx + dy * dy;
++        }
++    };
++
++    static constexpr int kEyeY = 87, kGlanceY = 96, kGlanceRows = 30;
++    static constexpr EyePair kListening{120, 111, 195, 109};
++    static constexpr bool sideGlance(plush::Frame frame)
++    {
++        return frame == plush::GlanceLeft || frame == plush::GlanceRight;
++    }
++
++    // Side glances sit on two different heads. Trim blank rows and use the
++    // reclaimed bytes for an alpha plane so either pose shows through.
++    template <plush::Frame F>
++    static void prepareGlance(uint8_t* pixels)
++    {
++        constexpr auto tile = plush::kTiles[F];
++        constexpr int size = tile.width * kGlanceRows;
++        static_assert(kGlanceY >= tile.y && kGlanceY + kGlanceRows <= tile.y + tile.height);
++        static_assert(size * 3 <= tile.width * tile.height * 2);
++        auto* data = pixels + tile.offset;
++        std::memmove(data, data + (kGlanceY - tile.y) * tile.width * 2, size * 2);
++        const auto* gaze = reinterpret_cast<const uint16_t*>(data);
++        const auto* base = reinterpret_cast<const uint16_t*>(pixels + plush::kTiles[plush::Background].offset);
++        auto* alpha = data + size * 2;
++        for (int y = kGlanceY; y < kGlanceY + kGlanceRows; ++y) {
++            for (int x = tile.x; x < tile.x + tile.width; ++x) {
++                // The edges in the source are already antialiased. Keep every
++                // changed pixel and cover the taller pupils on the tilted pose.
++                const bool changed = *gaze++ != base[y * kScreenWidth + x];
++                *alpha++ = changed || kListening.distanceSquared(x, y) <= 12 * 12 ? 255 : 0;
++            }
++        }
++    }
++
++    static void matchEyes(uint8_t* pixels, plush::Frame sprite, plush::Frame pose,
++                          EyePair eyes, int radius, const EyePair* raised = nullptr)
++    {
++        const auto& tile = plush::kTiles[sprite];
++        const auto& face = plush::kTiles[pose];
++        auto* dst = reinterpret_cast<uint16_t*>(pixels + tile.offset);
++        const auto* src = reinterpret_cast<const uint16_t*>(pixels + face.offset);
++        const int inner = radius * radius, outer = (radius + 2) * (radius + 2);
++        for (int y = tile.y; y < tile.y + tile.height; ++y) {
++            for (int x = tile.x; x < tile.x + tile.width; ++x, ++dst) {
++                int d = eyes.distanceSquared(x, y);
++                if (raised) d = std::min(d, raised->distanceSquared(x, y));
++                if (d <= inner) continue;
++                const uint16_t bg = src[(y - face.y) * face.width + x - face.x];
++                if (d >= outer) {
++                    *dst = bg;
++                    continue;
++                }
++                const int weight = (outer - d) * 32 / (outer - inner);
++                auto mix = [=](int shift, int mask) {
++                    const int a = (*dst >> shift) & mask, b = (bg >> shift) & mask;
++                    return ((a * weight + b * (32 - weight) + 16) >> 5) << shift;
++                };
++                *dst = mix(11, 31) | mix(5, 63) | mix(0, 31);
++            }
++        }
++    }
++
++    static void prepareEyes(uint8_t* pixels)
++    {
++        using namespace plush;
++        constexpr EyePair neutral{122, 113, 196, 113}, curious{135, 103, 201, 97};
++        constexpr EyePair reply{124, 111, 199, 114}, thinking{137, 100, 205, 98};
++        prepareGlance<GlanceLeft>(pixels);
++        prepareGlance<GlanceRight>(pixels);
++        matchEyes(pixels, Blink, Background, neutral, 10);
++        matchEyes(pixels, GiggleEyes, Background, neutral, 10);
++        matchEyes(pixels, ListeningBlink, ListeningHead, kListening, 12);
++        matchEyes(pixels, CuriousEyes, Background, neutral, 10, &curious);
++        // Speech covers the higher thinking eyes. Keep their replacement
++        // identical while the lower eyes smile, close and reopen.
++        matchEyes(pixels, ReplyBlink, ReplyEyes, reply, 10);
++        for (Frame frame : {ReplyEyes, ReplySmileEyes, ReplyBlink}) {
++            matchEyes(pixels, frame, ThinkingHead, reply, 10, &thinking);
++        }
++    }
++
+     bool loadPixels()
+     {
+         // All users of the sprite pack are created under the LVGL lock. A
+@@ -460,6 +571,7 @@
+                                                  pixels.get(), pixels.get(), &output_size,
+                                                  TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+             if (result != TINFL_STATUS_DONE || output_size != plush::kPixelBytes) return false;
++            prepareEyes(pixels.get());
+             _pixels = std::move(pixels);
+             cached_pixels = _pixels;
+         }
+@@ -468,11 +580,13 @@
+             const auto& tile = plush::kTiles[i];
+             auto& image = _images[i];
+             image.header.magic = LV_IMAGE_HEADER_MAGIC;
+-            image.header.cf = tile.hasAlpha ? LV_COLOR_FORMAT_RGB565A8 : LV_COLOR_FORMAT_RGB565;
++            const bool glance = sideGlance(static_cast<plush::Frame>(i));
++            const bool alpha = tile.hasAlpha || glance;
++            image.header.cf = alpha ? LV_COLOR_FORMAT_RGB565A8 : LV_COLOR_FORMAT_RGB565;
+             image.header.w = tile.width;
+-            image.header.h = tile.height;
++            image.header.h = glance ? kGlanceRows : tile.height;
+             image.header.stride = tile.width * 2;
+-            image.data_size = tile.width * tile.height * (tile.hasAlpha ? 3 : 2);
++            image.data_size = tile.width * image.header.h * (alpha ? 3 : 2);
+             image.data = _pixels.get() + tile.offset;
+         }
+         return true;
+@@ -488,9 +602,25 @@
          lv_obj_set_pos(slot.widget, tile.x, tile.y);
      }
 
@@ -233,7 +363,16 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
      void show(ImageSlot& slot, plush::Frame frame)
      {
          if (slot.frame == frame) return;
-@@ -532,7 +559,8 @@
++#ifdef CONFIG_STACKCHAN_SKIN_SAOIRSE
++        if (sideGlance(slot.frame) != sideGlance(frame)) {
++            const int top = sideGlance(frame) ? kGlanceY : plush::kTiles[plush::Blink].y;
++            lv_image_set_offset_y(slot.widget, top - kEyeY);
++        }
++#endif
+         slot.frame = frame;
+         if (frame == plush::Hidden) {
+             lv_obj_add_flag(slot.widget, LV_OBJ_FLAG_HIDDEN);
+@@ -532,7 +662,8 @@
          lv_obj_set_pos(_heart.widget, bounds.x + (idle ? age * 6 / duration : 3), bounds.y - rise);
 
          if (idle && age < 1150) {
@@ -243,7 +382,7 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
              const auto frame = static_cast<size_t>(age) / kFrameMs;
              mouth = frame < std::size(kGiggleMouths) ? kGiggleMouths[frame] : Hidden;
          }
-@@ -545,18 +573,18 @@
+@@ -545,18 +676,18 @@
          }
      }
 
@@ -270,7 +409,7 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
          if (!standby) {
              _last_snore_ms = now;
              if (_standby_offset >= 0) {
-@@ -589,13 +617,31 @@
+@@ -589,13 +720,31 @@
      {
          using namespace plush;
          const auto activity = _avatar.getConversationActivity();
@@ -304,7 +443,7 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
                  switch (_avatar.getEmotion()) {
                      case Emotion::Neutral: break;
                      case Emotion::Happy: eyes = blinking ? Blink : HappyEyes; mouth = Smile; break;
-@@ -609,17 +655,23 @@
+@@ -609,17 +758,23 @@
                  status = "Listening";
                  head = ListeningHead;
                  if (blinking) eyes = ListeningBlink;
@@ -329,7 +468,7 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
                  // Hold the smile through short dips in the envelope between syllables.
                  if (opening == 2) _last_emphasis = lv_tick_get();
                  const bool smiling = _avatar.getEmotion() == Emotion::Happy ||
-@@ -634,19 +686,18 @@
+@@ -634,19 +789,18 @@
              }
          }
 
@@ -353,7 +492,7 @@ diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/av
                  _speech_frames = 0;
                  _last_emphasis = 0;
              }
-@@ -663,7 +714,14 @@
+@@ -663,7 +817,14 @@
      lv_obj_t* _layer = nullptr;
      lv_obj_t* _status = nullptr;
      lv_timer_t* _timer = nullptr;
