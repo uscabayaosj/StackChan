@@ -1,0 +1,510 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,7 +2,7 @@
+ # CMakeLists in this exact order for cmake to work correctly
+ cmake_minimum_required(VERSION 3.16)
+
+-set(PROJECT_VER "1.6.34")
++set(PROJECT_VER "1.6.35")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+
+ # Add this line to disable the specific warning
+diff --git a/main/hal/face_centering.h b/main/hal/face_centering.h
+--- a/main/hal/face_centering.h
++++ b/main/hal/face_centering.h
+@@ -5,6 +5,8 @@
+ void PauseForReply();
+ void StartListeningTurn();
+ bool Request(speaker_tracking::Bearing bearing, bool wake, bool search = true, bool explicitRequest = false);
++// Screen coordinates: -1 left, +1 right, 0 straight ahead.
++int ListeningGaze();
+ void MotionTick();
+ void ManualOverride();
+ bool ConfirmedRecently(uint32_t maxAgeMs=2200);
+diff --git a/main/hal/face_centering.cpp b/main/hal/face_centering.cpp
+--- a/main/hal/face_centering.cpp
++++ b/main/hal/face_centering.cpp
+@@ -268,6 +268,18 @@
+ void StartListeningTurn()
+ {
+     replyGate.resume();
++}
++int ListeningGaze()
++{
++    // Called from LVGL. Never wait for tracking, camera inference or a servo.
++    Job job{};
++    {
++        std::unique_lock<std::mutex> lock(queueMutex, std::try_to_lock);
++        if (!lock.owns_lock() || (!hasJob && !running)) return 0;
++        job = pending;
++    }
++    if (!job.search || !allowed(job)) return 0;
++    return speaker_tracking::screenGaze(job.bearing, nowMs() - job.start);
+ }
+ void MotionTick()
+ {
+diff --git a/main/hal/speaker_bearing.h b/main/hal/speaker_bearing.h
+--- a/main/hal/speaker_bearing.h
++++ b/main/hal/speaker_bearing.h
+@@ -84,6 +84,14 @@
+ constexpr float kFrontalLag = 1.35f;
+ constexpr int kUnknownAlignment = 99;
+
++// Facing Saoirse, the robot's right is the viewer's left. Negative lag
++// commands positive yaw, so it corresponds to the leftward eye tile.
++inline int screenGaze(Bearing bearing, uint32_t ageMs)
++{
++    if (!bearing.reliable || ageMs >= 330) return 0;
++    return bearing.lag < -kFrontalLag ? -1 : bearing.lag > kFrontalLag ? 1 : 0;
++}
++
+ inline bool differentDirection(float first, float second)
+ {
+     // Near the end of the microphone baseline, a small delay change spans
+diff --git a/main/stackchan/avatar/skins/saoirse/plush_motion.h b/main/stackchan/avatar/skins/saoirse/plush_motion.h
+new file mode 100644
+--- /dev/null
++++ b/main/stackchan/avatar/skins/saoirse/plush_motion.h
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <cstdint>
++
++namespace stackchan::avatar::plush {
++
++// Input is the existing 0..100 playback envelope, sampled at 66 ms. Open
++// immediately on an accent. Different release thresholds suppress flicker
++// around 12 and 52. Even a full opening closes in two silent samples.
++class SpeechOpening {
++public:
++    int sample(int level)
++    {
++        if (level >= 52 || (_opening == 2 && level >= 42)) _opening = 2;
++        else if (level >= 12 || (_opening > 0 && level >= 8) || _opening == 2) _opening = 1;
++        else _opening = 0;
++        return _opening;
++    }
++
++private:
++    int _opening = 0;
++};
++
++// Follow the existing BlinkModifier. Add a soft reopening and, occasionally,
++// a second closure without ever overwriting the underlying eye weights.
++class BlinkSequence {
++public:
++    enum class Lid { Open, Soft, Closed };
++
++    Lid sample(uint32_t now, bool closed, bool standby)
++    {
++        if (!standby) {
++            _wasClosed = _reopening = false;
++        } else if (closed) {
++            _wasClosed = true;
++            _reopening = false;
++        } else if (_wasClosed) {
++            _wasClosed = false;
++            _reopening = true;
++            _openedAt = now;
++            _count = (_count + 1) % 3;
++        }
++        if (closed) return Lid::Closed;
++        if (!_reopening) return Lid::Open;
++        const uint32_t age = now - _openedAt;
++        if (age < 66) return Lid::Soft;
++        if (_count == 2) {
++            if (age < 198) return Lid::Open;
++            if (age < 330) return Lid::Closed;
++            if (age < 396) return Lid::Soft;
++        }
++        _reopening = false;
++        return Lid::Open;
++    }
++
++private:
++    uint32_t _openedAt = 0;
++    unsigned _count = 0;
++    bool _wasClosed = false;
++    bool _reopening = false;
++};
++
++// A held random glance should settle back on the viewer. Changes to the
++// breath modifier's Y offset must not keep renewing a horizontal glance.
++class Glance {
++public:
++    int sample(uint32_t now, int direction)
++    {
++        if (_direction != direction) {
++            _direction = direction;
++            _start = now;
++        }
++        return now - _start < 720 ? _direction : 0;
++    }
++
++private:
++    uint32_t _start = 0;
++    int _direction = 0;
++};
++
++// Only four small shoulder updates in five seconds. The pose at the
++// beginning and end of each snore interval is the untouched portrait.
++constexpr int shoulderDrop(uint32_t elapsed)
++{
++    const auto phase = elapsed % 5000;
++    return phase < 700 || phase >= 4100 ? 0 : phase < 1430 || phase >= 3120 ? 1 : 2;
++}
++
++constexpr bool thinkingPause(uint32_t elapsed)
++{
++    const auto phase = elapsed % 3250;
++    return phase >= 1180 && phase < 1840;
++}
++
++}  // namespace stackchan::avatar::plush
+diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+--- a/main/stackchan/avatar/skins/saoirse/saoirse.cpp
++++ b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+@@ -1,10 +1,13 @@
+ #include "saoirse.h"
+ #include "../default/default.h"
+ #include "plush_frames.h"
++#include "plush_motion.h"
++#include <hal/face_centering.h>
+ #include <hal/board/hal_bridge.h>
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstring>
+ #include <esp_heap_caps.h>
+ #include <esp_log.h>
+ #include <miniz.h>
+@@ -318,8 +321,20 @@
+         auto* background = lv_image_create(_layer);
+         lv_obj_remove_flag(background, LV_OBJ_FLAG_CLICKABLE);
+         lv_image_set_src(background, &_images[plush::Background]);
++        // Clip existing bitmaps to the moving regions. A breath invalidates
++        // only two outer strips, leaving the chin and chest still.
++        for (int side = 0; side < 2; ++side) {
++            auto& slot = _shoulders[side];
++            makeSlot(slot, plush::Background);
++            window(slot, plush::Background, side ? 224 : 32, kShoulderY, 64, 20);
++        }
+         makeSlot(_head, plush::ListeningHead);
+-        makeSlot(_eyes, plush::Blink);
++        for (int side = 0; side < 2; ++side) {
++            auto& slot = _eyes[side];
++            makeSlot(slot, plush::Blink);
++            // Include the leftmost glance (105) and the tilted gaze's feather (148).
++            window(slot, plush::Blink, side ? 174 : 105, kEyeY, 44, 40);
++        }
+         makeSlot(_mouth, plush::ClosedMouth);
+         makeSlot(_mic, plush::LowMic);
+         makeSlot(_left_cheek, plush::PetBlush);
+@@ -360,6 +375,10 @@
+         if (!_layer) return;
+         if (!_left_glow.widget) {
+             lv_timer_pause(_timer);
++            breathe(0);
++            show(_heart, Hidden);
++            show(_left_cheek, Hidden);
++            show(_right_cheek, Hidden);
+             lv_obj_set_pos(_layer, 0, 0);
+             lv_obj_add_flag(_status, LV_OBJ_FLAG_HIDDEN);
+             makeSlot(_left_glow, FarewellLeftGlow);
+@@ -383,7 +402,7 @@
+         }
+
+         show(_head, speaking ? ThinkingHead : Hidden);
+-        show(_eyes, eyes);
++        for (auto& slot : _eyes) show(slot, eyes);
+         show(_mouth, mouth);
+         show(_mic, mic);
+         show(_left_glow, glow ? FarewellLeftGlow : Hidden);
+@@ -440,6 +459,98 @@
+     };
+
+ #ifdef CONFIG_STACKCHAN_SKIN_SAOIRSE
++    // Some poses have slightly different fabric shading.
++    // Match their surroundings once, before sharing the decoded RGB565 atlas.
++    // Keep the whole bead and lid opaque, then feather the outer two pixels.
++    struct EyePair {
++        int lx, ly, rx, ry;
++
++        int distanceSquared(int x, int y) const
++        {
++            const int dx = x - (x < 160 ? lx : rx);
++            const int dy = y - (x < 160 ? ly : ry);
++            return dx * dx + dy * dy;
++        }
++    };
++
++    static constexpr int kEyeY = 87, kGlanceY = 96, kGlanceRows = 30;
++    static constexpr EyePair kListening{120, 111, 195, 109};
++    static constexpr bool sideGlance(plush::Frame frame)
++    {
++        return frame == plush::GlanceLeft || frame == plush::GlanceRight;
++    }
++
++    // Side glances sit on two different heads. Trim blank rows and use the
++    // reclaimed bytes for an alpha plane so either pose shows through.
++    template <plush::Frame F>
++    static void prepareGlance(uint8_t* pixels)
++    {
++        constexpr auto tile = plush::kTiles[F];
++        constexpr int size = tile.width * kGlanceRows;
++        static_assert(kGlanceY >= tile.y && kGlanceY + kGlanceRows <= tile.y + tile.height);
++        static_assert(size * 3 <= tile.width * tile.height * 2);
++        auto* data = pixels + tile.offset;
++        std::memmove(data, data + (kGlanceY - tile.y) * tile.width * 2, size * 2);
++        const auto* gaze = reinterpret_cast<const uint16_t*>(data);
++        const auto* base = reinterpret_cast<const uint16_t*>(pixels + plush::kTiles[plush::Background].offset);
++        auto* alpha = data + size * 2;
++        for (int y = kGlanceY; y < kGlanceY + kGlanceRows; ++y) {
++            for (int x = tile.x; x < tile.x + tile.width; ++x) {
++                // The edges in the source are already antialiased. Keep every
++                // changed pixel and cover the taller pupils on the tilted pose.
++                const bool changed = *gaze++ != base[y * kScreenWidth + x];
++                *alpha++ = changed || kListening.distanceSquared(x, y) <= 12 * 12 ? 255 : 0;
++            }
++        }
++    }
++
++    static void matchEyes(uint8_t* pixels, plush::Frame sprite, plush::Frame pose,
++                          EyePair eyes, int radius, const EyePair* raised = nullptr)
++    {
++        const auto& tile = plush::kTiles[sprite];
++        const auto& face = plush::kTiles[pose];
++        auto* dst = reinterpret_cast<uint16_t*>(pixels + tile.offset);
++        const auto* src = reinterpret_cast<const uint16_t*>(pixels + face.offset);
++        const int inner = radius * radius, outer = (radius + 2) * (radius + 2);
++        for (int y = tile.y; y < tile.y + tile.height; ++y) {
++            for (int x = tile.x; x < tile.x + tile.width; ++x, ++dst) {
++                int d = eyes.distanceSquared(x, y);
++                if (raised) d = std::min(d, raised->distanceSquared(x, y));
++                if (d <= inner) continue;
++                const uint16_t bg = src[(y - face.y) * face.width + x - face.x];
++                if (d >= outer) {
++                    *dst = bg;
++                    continue;
++                }
++                const int weight = (outer - d) * 32 / (outer - inner);
++                auto mix = [=](int shift, int mask) {
++                    const int a = (*dst >> shift) & mask, b = (bg >> shift) & mask;
++                    return ((a * weight + b * (32 - weight) + 16) >> 5) << shift;
++                };
++                *dst = mix(11, 31) | mix(5, 63) | mix(0, 31);
++            }
++        }
++    }
++
++    static void prepareEyes(uint8_t* pixels)
++    {
++        using namespace plush;
++        constexpr EyePair neutral{122, 113, 196, 113}, curious{135, 103, 201, 97};
++        constexpr EyePair reply{124, 111, 199, 114}, thinking{137, 100, 205, 98};
++        prepareGlance<GlanceLeft>(pixels);
++        prepareGlance<GlanceRight>(pixels);
++        matchEyes(pixels, Blink, Background, neutral, 10);
++        matchEyes(pixels, GiggleEyes, Background, neutral, 10);
++        matchEyes(pixels, ListeningBlink, ListeningHead, kListening, 12);
++        matchEyes(pixels, CuriousEyes, Background, neutral, 10, &curious);
++        // Speech covers the higher thinking eyes. Keep their replacement
++        // identical while the lower eyes smile, close and reopen.
++        matchEyes(pixels, ReplyBlink, ReplyEyes, reply, 10);
++        for (Frame frame : {ReplyEyes, ReplySmileEyes, ReplyBlink}) {
++            matchEyes(pixels, frame, ThinkingHead, reply, 10, &thinking);
++        }
++    }
++
+     bool loadPixels()
+     {
+         // All users of the sprite pack are created under the LVGL lock. A
+@@ -460,6 +571,7 @@
+                                                  pixels.get(), pixels.get(), &output_size,
+                                                  TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+             if (result != TINFL_STATUS_DONE || output_size != plush::kPixelBytes) return false;
++            prepareEyes(pixels.get());
+             _pixels = std::move(pixels);
+             cached_pixels = _pixels;
+         }
+@@ -468,11 +580,13 @@
+             const auto& tile = plush::kTiles[i];
+             auto& image = _images[i];
+             image.header.magic = LV_IMAGE_HEADER_MAGIC;
+-            image.header.cf = tile.hasAlpha ? LV_COLOR_FORMAT_RGB565A8 : LV_COLOR_FORMAT_RGB565;
++            const bool glance = sideGlance(static_cast<plush::Frame>(i));
++            const bool alpha = tile.hasAlpha || glance;
++            image.header.cf = alpha ? LV_COLOR_FORMAT_RGB565A8 : LV_COLOR_FORMAT_RGB565;
+             image.header.w = tile.width;
+-            image.header.h = tile.height;
++            image.header.h = glance ? kGlanceRows : tile.height;
+             image.header.stride = tile.width * 2;
+-            image.data_size = tile.width * tile.height * (tile.hasAlpha ? 3 : 2);
++            image.data_size = tile.width * image.header.h * (alpha ? 3 : 2);
+             image.data = _pixels.get() + tile.offset;
+         }
+         return true;
+@@ -488,9 +602,25 @@
+         lv_obj_set_pos(slot.widget, tile.x, tile.y);
+     }
+
++    static void window(ImageSlot& slot, plush::Frame frame, int x, int y, int w, int h)
++    {
++        const auto& tile = plush::kTiles[frame];
++        lv_obj_set_pos(slot.widget, x, y);
++        lv_obj_set_size(slot.widget, w, h);
++        lv_image_set_inner_align(slot.widget, LV_IMAGE_ALIGN_TOP_LEFT);
++        lv_image_set_offset_x(slot.widget, tile.x - x);
++        lv_image_set_offset_y(slot.widget, tile.y - y);
++    }
++
+     void show(ImageSlot& slot, plush::Frame frame)
+     {
+         if (slot.frame == frame) return;
++#ifdef CONFIG_STACKCHAN_SKIN_SAOIRSE
++        if (sideGlance(slot.frame) != sideGlance(frame)) {
++            const int top = sideGlance(frame) ? kGlanceY : plush::kTiles[plush::Blink].y;
++            lv_image_set_offset_y(slot.widget, top - kEyeY);
++        }
++#endif
+         slot.frame = frame;
+         if (frame == plush::Hidden) {
+             lv_obj_add_flag(slot.widget, LV_OBJ_FLAG_HIDDEN);
+@@ -532,7 +662,8 @@
+         lv_obj_set_pos(_heart.widget, bounds.x + (idle ? age * 6 / duration : 3), bounds.y - rise);
+
+         if (idle && age < 1150) {
+-            eyes = age >= 100 && age < 210 ? GiggleEyes : HappyEyes;
++            // Two eye squeezes match the first and last giggle bursts.
++            eyes = (age >= 100 && age < 235) || (age >= 660 && age < 805) ? GiggleEyes : HappyEyes;
+             const auto frame = static_cast<size_t>(age) / kFrameMs;
+             mouth = frame < std::size(kGiggleMouths) ? kGiggleMouths[frame] : Hidden;
+         }
+@@ -545,18 +676,18 @@
+         }
+     }
+
+-    plush::Frame standbyGaze()
++    void breathe(int drop)
+     {
+-        const auto gaze = _avatar.leftEye().getPosition();
+-        if (gaze.x < -7) return plush::GlanceLeft;
+-        if (gaze.x > 7) return plush::GlanceRight;
+-        if (gaze.y < -4) return plush::GlanceUp;
+-        return plush::Hidden;
++        if (drop == _drop) return;
++        _drop = drop;
++        for (auto& slot : _shoulders) {
++            if (drop) lv_image_set_offset_y(slot.widget, drop - kShoulderY);
++            show(slot, drop ? plush::Background : plush::Hidden);
++        }
+     }
+
+-    void updateStandby(bool standby, plush::Frame& eyes, plush::Frame& mouth)
++    void updateStandby(uint32_t now, bool standby, plush::Frame& eyes, plush::Frame& mouth)
+     {
+-        const auto now = lv_tick_get();
+         if (!standby) {
+             _last_snore_ms = now;
+             if (_standby_offset >= 0) {
+@@ -589,13 +720,31 @@
+     {
+         using namespace plush;
+         const auto activity = _avatar.getConversationActivity();
+-        const bool blinking = _avatar.leftEye().getWeight() == 25;
++        const uint32_t now = lv_tick_get();
++        if (activity != _activity) _activity_since = now;
++        const bool available = activity != ConversationActivity::Talking && !_pet_started &&
++            !_avatar.isModifyLocked() && lv_obj_is_visible(_layer) &&
++            lv_obj_has_flag(_avatar._shutter_layer, LV_OBJ_FLAG_HIDDEN);
++        const bool idle = activity == ConversationActivity::Idle;
++        const bool standby = idle && available && hal_bridge::is_xiaozhi_idle();
++        const auto lid = _blink.sample(now, _avatar.leftEye().getWeight() == 25, standby);
++        const bool blinking = lid == BlinkSequence::Lid::Closed;
++        const auto pos = _avatar.leftEye().getPosition();
++        const int direction = pos.x < -7 ? -1 : pos.x > 7 ? 1 : pos.y < -4 ? 2 : 0;
++        const int glance = _glance.sample(now, standby ? direction : 0);
++        // A fresh tracking cue briefly redirects the eyes. Keep the pose
++        // steady so that returning to centre only redraws the two eyes.
++        const int speaker = available && (activity == ConversationActivity::Listening || (idle && !standby))
++            ? face_centering::ListeningGaze() : 0;
+         Frame head = Hidden, eyes = Hidden, mouth = Hidden, mic = Hidden;
+         const char* status = "Standby";
+
+         switch (activity) {
+             case ConversationActivity::Idle:
+-                eyes = blinking ? Blink : standbyGaze();
++                if (blinking) eyes = Blink;
++                else if (lid == BlinkSequence::Lid::Soft) eyes = SoftEyes;
++                else if (speaker) eyes = speaker < 0 ? GlanceLeft : GlanceRight;
++                else if (glance) eyes = glance == 2 ? GlanceUp : glance < 0 ? GlanceLeft : GlanceRight;
+                 switch (_avatar.getEmotion()) {
+                     case Emotion::Neutral: break;
+                     case Emotion::Happy: eyes = blinking ? Blink : HappyEyes; mouth = Smile; break;
+@@ -609,17 +758,23 @@
+                 status = "Listening";
+                 head = ListeningHead;
+                 if (blinking) eyes = ListeningBlink;
++                else if (speaker) eyes = speaker < 0 ? GlanceLeft : GlanceRight;
+                 break;
+             case ConversationActivity::Thinking:
+                 status = "Thinking";
+                 head = ThinkingHead;
++                if (available && thinkingPause(now - _activity_since)) {
++                    eyes = ReplyEyes;
++                    mouth = ClosedMouth;
++                }
++                if (blinking) eyes = ReplyBlink;
+                 break;
+             case ConversationActivity::Talking: {
+                 status = "Speaking";
+                 // Keep the head pose across Thinking and Speaking so only small tiles redraw with audio.
+                 head = ThinkingHead;
+                 const int level = _avatar.mouth().getWeight();
+-                const int opening = level >= 52 ? 2 : level >= 12 ? 1 : 0;
++                const int opening = _speech.sample(level);
+                 // Hold the smile through short dips in the envelope between syllables.
+                 if (opening == 2) _last_emphasis = lv_tick_get();
+                 const bool smiling = _avatar.getEmotion() == Emotion::Happy ||
+@@ -634,19 +789,18 @@
+             }
+         }
+
+-        const bool standby = activity == ConversationActivity::Idle && hal_bridge::is_xiaozhi_idle() &&
+-            !_pet_started && !_avatar.isModifyLocked() && lv_obj_is_visible(_layer) &&
+-            lv_obj_has_flag(_avatar._shutter_layer, LV_OBJ_FLAG_HIDDEN);
+-        updateStandby(standby, eyes, mouth);
++        updateStandby(now, standby, eyes, mouth);
++        breathe(standby ? shoulderDrop(now - _last_snore_ms) : 0);
+         updatePet(activity, eyes, mouth);
+         show(_head, head);
+-        show(_eyes, eyes);
++        for (auto& slot : _eyes) show(slot, eyes);
+         show(_mouth, mouth);
+         show(_mic, mic);
+         if (activity != _activity) {
+             if (_activity == ConversationActivity::Talking) {
+                 ESP_LOGI(kTag, "Speech animation closed=%d small=%d open=%d", !!(_speech_frames & 1),
+                          !!(_speech_frames & 2), !!(_speech_frames & 4));
++                _speech = {};
+                 _speech_frames = 0;
+                 _last_emphasis = 0;
+             }
+@@ -663,7 +817,14 @@
+     lv_obj_t* _layer = nullptr;
+     lv_obj_t* _status = nullptr;
+     lv_timer_t* _timer = nullptr;
+-    ImageSlot _head, _eyes, _mouth, _mic;
++    static constexpr int kShoulderY = 187;
++    ImageSlot _shoulders[2], _eyes[2];
++    int _drop = 0;
++    plush::Glance _glance;
++    plush::BlinkSequence _blink;
++    plush::SpeechOpening _speech;
++    uint32_t _activity_since = 0;
++    ImageSlot _head, _mouth, _mic;
+     ImageSlot _left_glow, _right_glow;
+     uint8_t _farewell_glow = 0;
+     ImageSlot _left_cheek, _right_cheek, _heart;

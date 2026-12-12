@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Saoirse · Plush animation</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f8f2e9;
+      color: #39261d;
+      font:
+        15px/1.5 system-ui,
+        sans-serif;
+    }
+    main {
+      width: min(796px, 100%);
+      padding: clamp(20px, 6vh, 64px) 20px 28px;
+      margin: auto;
+    }
+    header,
+    .bar,
+    .controls,
+    .scene {
+      display: flex;
+      align-items: center;
+    }
+    header {
+      gap: 14px;
+      border-bottom: 1px solid #ddcec0;
+      padding: 0 0 22px;
+      margin-bottom: 26px;
+    }
+    h1 {
+      margin: 0;
+      font:
+        600 36px/1 Georgia,
+        serif;
+      letter-spacing: -1.6px;
+    }
+    header span {
+      font-size: 15px;
+      color: #745f51;
+      border-left: 1px solid #d9c7b6;
+      padding-left: 14px;
+    }
+    header svg {
+      width: 43px;
+    }
+    .stage {
+      background: #251611;
+      color: #ffeeda;
+      border-radius: 22px;
+      padding: 24px 20px 16px;
+      box-shadow: 0 6px 20px #52220a14;
+    }
+    .screens {
+      display: flex;
+      justify-content: space-evenly;
+      gap: 16px;
+      margin-bottom: 19px;
+    }
+    figure {
+      width: 320px;
+      max-width: 100%;
+      margin: 0;
+      min-width: 0;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      aspect-ratio: 4/3;
+      border-radius: 10px;
+      box-shadow: 0 0 0 1px #efdab61f;
+    }
+    figcaption {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin: 0 0 10px;
+      font-weight: 600;
+      font-size: 16px;
+    }
+    figcaption small {
+      margin-left: auto;
+      color: #cbb4a6;
+      font:
+        13px ui-monospace,
+        monospace;
+    }
+    figcaption i {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #d7bdad;
+    }
+    figure + figure i {
+      background: #ff993e;
+    }
+    .controls {
+      gap: 12px;
+      padding: 12px 5px 0;
+      border-top: 1px solid #544137;
+    }
+    .controls button {
+      color: #fff1e3;
+      background: transparent;
+      border: 0;
+      min-width: 44px;
+      font-weight: 600;
+    }
+    .controls button:hover {
+      background: #49372e;
+    }
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font: inherit;
+      min-height: 42px;
+      cursor: pointer;
+      border-radius: 10px;
+      background: #fffbf6;
+      border: 1px solid #ddcdbd;
+      color: #3c2c21;
+      padding: 7px 12px;
+      font-size: 14px;
+    }
+    button:hover {
+      border-color: #3b291e;
+    }
+    button:focus-visible,
+    input:focus-visible {
+      outline: 3px solid #72c5ff;
+      outline-offset: 3px;
+    }
+    button[aria-current='true'] {
+      border-color: #155b90;
+      color: #154d79;
+      background: #dfedfa;
+    }
+    svg {
+      display: block;
+    }
+    #timeline {
+      flex: 1;
+      min-width: 38px;
+      width: 100%;
+      height: 30px;
+      cursor: pointer;
+      accent-color: #ffad65;
+    }
+    #clock {
+      white-space: nowrap;
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    .scene {
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .scene button {
+      flex: 1;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .bar {
+      justify-content: space-between;
+      margin: 25px 0 12px;
+    }
+    h2 {
+      margin: 0;
+      font-size: 17px;
+      letter-spacing: -0.3px;
+    }
+    .bar small,
+    footer {
+      font-size: 13px;
+      color: #715f54;
+    }
+    #hint {
+      min-height: 3em;
+      margin: 15px 0 12px;
+      font-size: 15px;
+    }
+    footer {
+      border-top: 1px solid #ddcec0;
+      padding: 16px 0;
+    }
+    @media (max-width: 675px) {
+      main {
+        padding: 16px 13px;
+      }
+      header {
+        margin-bottom: 14px;
+        padding-bottom: 15px;
+        gap: 9px;
+      }
+      header span {
+        font-size: 13px;
+        padding-left: 10px;
+      }
+      h1 {
+        font-size: 29px;
+      }
+      header svg {
+        width: 32px;
+      }
+      .stage {
+        padding: 15px 13px 8px;
+      }
+      .screens {
+        align-items: center;
+        flex-direction: column;
+        margin-bottom: 14px;
+      }
+      figure {
+        width: min(320px, 37vh);
+      }
+      .controls {
+        gap: 5px;
+        padding: 6px 0 0;
+      }
+      figcaption {
+        font-size: 14px;
+        margin-bottom: 5px;
+      }
+      .bar {
+        margin-top: 17px;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <svg
+        viewBox="0 0 48 48"
+        fill="none"
+        stroke="#37251b"
+        stroke-linecap="round"
+        stroke-width="3"
+        aria-hidden="true"
+      >
+        <path d="M6 25a18 18 0 0 1 36 0" />
+        <rect x="7" y="10" width="34" height="31" rx="14" fill="#ed802d" stroke="none" />
+        <rect x="12" y="16" width="24" height="19" rx="9" fill="#ffebca" stroke="none" />
+        <path d="M6 24v7m36-7v7" stroke="#1678bc" stroke-width="7" />
+        <path d="M18.5 25v.6m11-0.6v.6" />
+        <path d="M22 29q2 2 4 0" stroke-width="1.7" />
+      </svg>
+      <h1>Saoirse</h1>
+      <span>Plush animation</span>
+    </header>
+    <div class="stage">
+      <div class="screens">
+        <figure>
+          <figcaption><i></i>Original<small>1.6.34</small></figcaption>
+          <canvas width="320" height="240" aria-label="Original motion"></canvas>
+        </figure>
+        <figure>
+          <figcaption><i></i>Updated<small>1.6.35</small></figcaption>
+          <canvas width="320" height="240" aria-label="Updated motion"></canvas>
+        </figure>
+      </div>
+      <div class="controls">
+        <button id="play" aria-label="Play" disabled>▶</button>
+        <input disabled id="timeline" type="range" min="0" max="378" value="0" aria-label="Frame" />
+        <span id="clock">0:00 / 0:25</span>
+        <button id="speed" aria-label="Change speed">1×</button>
+      </div>
+    </div>
+    <div class="bar">
+      <h2>Jump to a gesture</h2>
+      <small>320 × 240 · RGB565</small>
+    </div>
+    <nav class="scene" aria-label="Gestures"></nav>
+    <p id="hint" role="status">Loading the two displays…</p>
+    <footer>
+      Two recordings of the firmware renderer with the same simulated inputs. The speaker direction and speech
+      levels are scripted. Playback is silent.
+    </footer>
+  </main>
+  <script type="module">
+    const blinkReview = false;
+    const streams = [
+      /* CAPTURES */
+    ].flat();
+    const $ = (s) => document.querySelector(s);
+    const play = $('#play'),
+      seek = $('#timeline'),
+      speed = $('#speed');
+    const chapters = [
+      [
+        0,
+        'Breath',
+        'Watch the outer edges of her shoulders. She takes a quiet breath while her face stays still.',
+      ],
+      [
+        59,
+        'Glance',
+        'Her eyes return to you after a short glance, even if the original gaze signal stays off to one side.',
+      ],
+      [165, 'Blink', 'Look for the softer reopening and a second quick blink.'],
+      [
+        223,
+        'Snore',
+        'The familiar pout and sleepy expression still appear after about 15 seconds in standby.',
+      ],
+      [
+        251,
+        'Listen',
+        'A voice comes from the left. Her eyes briefly look that way, then settle straight ahead.',
+      ],
+      [283, 'Think', 'She looks up, then checks back in with a little smile.'],
+      [
+        310,
+        'Speak',
+        'Both faces receive the same volume changes. Watch how the updated mouth and mic hold steady between syllables.',
+      ],
+      [352, 'Giggle', 'A head pat triggers two happy eye squeezes timed to her giggle.'],
+    ];
+    async function decode(encoded, canvas) {
+      const data = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate'));
+      const src = new DataView(await new Response(stream).arrayBuffer());
+      const ctx = canvas.getContext('2d'),
+        image = ctx.createImageData(320, 240),
+        p = image.data;
+      let pos = 0,
+        frame = -1;
+      return (target) => {
+        if (target === frame) return;
+        if (target < frame) {
+          frame = -1;
+          pos = 0;
+        }
+        let dirty = false;
+        while (frame < target) {
+          const rows = src.getUint8(pos++);
+          if (rows) dirty = true;
+          for (let i = 0; i < rows; i++) {
+            let offset = 4 * src.getUint32(pos, true);
+            const length = src.getUint16(pos + 4, true);
+            pos += 6;
+            for (let j = 0; j < length; j++) {
+              const word = src.getUint16(pos, true);
+              const r = word >> 11,
+                g = (word >> 5) & 63,
+                b = word & 31;
+              p[offset++] = (r << 3) | (r >> 2);
+              p[offset++] = (g << 2) | (g >> 4);
+              p[offset++] = (b << 3) | (b >> 2);
+              p[offset++] = 255;
+              pos += 2;
+            }
+          }
+          frame++;
+        }
+        if (dirty) ctx.putImageData(image, 0, 0);
+      };
+    }
+    async function init() {
+      if (blinkReview) {
+        document.title = 'Saoirse · Blink comparison';
+        $('header span').textContent = 'Blink comparison';
+        const captions = document.querySelectorAll('figcaption');
+        captions[0].innerHTML = '<i></i>Before fix<small>1.6.35</small>';
+        captions[1].innerHTML = '<i></i>Corrected<small>1.6.35</small>';
+        chapters.find((c) => c[1] === 'Blink')[2] =
+          'Watch the fabric around the eyelids on the right. The double blink repeats until you scrub or choose another gesture.';
+      }
+      const screens = await Promise.all(
+        Array.from(document.querySelectorAll('canvas'), (c, i) => decode(streams[i], c)),
+      );
+      const blinkStart = 165 * 66, blinkEnd = 186 * 66;
+      let loopBlink = blinkReview,
+        ms = blinkReview ? blinkStart : 0,
+        last = 0,
+        rate = blinkReview ? 0.25 : 1,
+        playing = false,
+        selected = -1,
+        request;
+      speed.textContent = rate + '×';
+      function draw() {
+        const f = Math.floor(ms / 66);
+        for (const screen of screens) screen(f);
+        seek.value = f;
+        $('#clock').textContent = '0:' + String(Math.floor(ms / 1000)).padStart(2, '0') + ' / 0:25';
+        const chapter = chapters.findLastIndex((c) => c[0] <= f);
+        if (chapter !== selected) {
+          selected = chapter;
+          buttons.forEach((b, i) => b.setAttribute('aria-current', i === chapter));
+          $('#hint').textContent = chapters[chapter][2];
+        }
+      }
+      function step(now) {
+        if (last) {
+          ms += (now - last) * rate;
+          if (loopBlink) ms = blinkStart + (ms - blinkStart) % (blinkEnd - blinkStart);
+          else ms %= 379 * 66;
+        }
+        last = now;
+        draw();
+        request = requestAnimationFrame(step);
+      }
+      function run(value) {
+        cancelAnimationFrame(request);
+        playing = value;
+        last = 0;
+        play.innerHTML = playing ? '&#10074;&#10074;' : '&#9654;';
+        play.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+        if (playing) request = requestAnimationFrame(step);
+      }
+      const buttons = chapters.map(([f, title]) => {
+        const b = document.createElement('button');
+        b.textContent = title;
+        b.onclick = () => {
+          loopBlink = blinkReview && title === 'Blink';
+          ms = f * 66;
+          draw();
+          run(true);
+        };
+        $('.scene').append(b);
+        return b;
+      });
+      play.onclick = () => run(!playing);
+      seek.oninput = () => {
+        run(false);
+        loopBlink = false;
+        ms = +seek.value * 66;
+        draw();
+      };
+      speed.onclick = () => {
+        rate = rate === 1 ? 0.5 : rate === 0.5 ? 0.25 : 1;
+        speed.textContent = rate + '×';
+      };
+      document.onvisibilitychange = () => {
+        last = 0;
+      };
+      document.onkeydown = (e) => {
+        if (e.target === document.body && e.code === 'Space') {
+          e.preventDefault();
+          run(!playing);
+        }
+      };
+      play.disabled = seek.disabled = false;
+      draw();
+      run(!matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+    init().catch(() => {
+      $('#hint').textContent =
+        'Unable to read the captures. Open the finished preview in a recent version of Chrome or Safari.';
+    });
+  </script>
+</html>
