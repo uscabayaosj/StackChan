@@ -111,6 +111,8 @@ patch --dry-run -p1 < /path/to/saoirse-standby-animation.patch
 patch -p1 < /path/to/saoirse-standby-animation.patch
 patch --dry-run -p1 < /path/to/saoirse-companion-poll.patch
 patch -p1 < /path/to/saoirse-companion-poll.patch
+patch --dry-run -p1 < /path/to/saoirse-plush-motion.patch
+patch -p1 < /path/to/saoirse-plush-motion.patch
 cp /path/to/plush-face/saoirse_plush.bin main/assets/
 cp /path/to/plush-face/saoirse_card_portrait.rgb565 main/assets/
 cp /path/to/plush-face/saoirse_goodbye.s16 main/assets/
@@ -137,6 +139,8 @@ The [climate telemetry patch](firmware/saoirse-climate-telemetry.patch) brings t
 Firmware 1.6.33 gives the plush face a little pout and a silent snore about every 15 seconds in AI Agent standby. The face and Standby badge shift a few pixels at each snore to reduce static LCD exposure. Waking or petting Saoirse interrupts the animation.
 
 The [1.6.34 polling patch](firmware/saoirse-companion-poll.patch) prevents a tight retry loop when a fast, empty response has a missing or malformed delay. It preserves the usual six-second idle delay, accepts numeric delays up to ten seconds, and keeps live camera polling at 180 ms. When a standalone long poll has already waited six seconds, it can continue immediately without a retry header. Run the [host regression test](firmware/companion-poll-test.cpp) with a C++17 compiler and the patched firmware’s `main` directory on the include path.
+
+The [1.6.35 motion patch](firmware/saoirse-plush-motion.patch) keeps the existing plush artwork and 66 ms timer. Saoirse breathes gently in standby, softens her blinks and looks briefly toward a reliable speaker cue. A short smile breaks up long thinking pauses. Two eye squeezes accompany the giggle. Separate opening and closing thresholds steady the mouth and microphone light during speech. See the [display comparison and build checks](firmware/plush-motion/README.md).
 
 To regenerate the sprites from the approved [source poses](firmware/plush-face/source.png), run `python3 companion/firmware/plush-face/render.py /path/to/output` with Pillow installed. Copy `saoirse_plush.bin` to `firmware/main/assets/` and `plush_frames.h` to `firmware/main/stackchan/avatar/skins/saoirse/`. To regenerate the embedded giggle, run `python3 companion/firmware/plush-face/render_giggle.py /path/to/saoirse_giggle.ogg` with FFmpeg and libopus installed.
 
