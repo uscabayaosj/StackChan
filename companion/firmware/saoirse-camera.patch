@@ -1,0 +1,316 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,7 +2,7 @@
+ # CMakeLists in this exact order for cmake to work correctly
+ cmake_minimum_required(VERSION 3.16)
+
+-set(PROJECT_VER "1.6.35")
++set(PROJECT_VER "1.6.36")
+ add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
+
+ # Add this line to disable the specific warning
+diff --git a/main/hal/board/stackchan_display.cc b/main/hal/board/stackchan_display.cc
+--- a/main/hal/board/stackchan_display.cc
++++ b/main/hal/board/stackchan_display.cc
+@@ -434,6 +434,8 @@
+     if (!companion_camera_timer_) {
+         companion_camera_timer_ = lv_timer_create([](lv_timer_t* timer) {
+             auto* display = static_cast<StackChanAvatarDisplay*>(lv_timer_get_user_data(timer));
++            auto& robot = GetStackChan();
++            if (robot.hasAvatar()) robot.avatar().setRemoteCamera(false);
+             lv_obj_add_flag(display->companion_camera_indicator_, LV_OBJ_FLAG_HIDDEN);
+             lv_timer_pause(timer);
+         }, 3500, this);
+@@ -442,6 +444,9 @@
+             return false;
+         }
+     }
++    auto& robot = GetStackChan();
++    if (robot.hasAvatar()) robot.avatar().setRemoteCamera(true);
++    if (live && preview_image_ && preview_image_cached_) HidePhotoPreview();
+     lv_label_set_text(companion_camera_indicator_, live ? "Remote camera live" : "Remote photo");
+     lv_obj_remove_flag(companion_camera_indicator_, LV_OBJ_FLAG_HIDDEN);
+     lv_timer_reset(companion_camera_timer_);
+@@ -461,7 +466,7 @@
+     if (shutter_duration_ms_ > 0) {
+         shutter_started_ms_ = lv_tick_get();
+         HidePhotoPreview();
+-        ESP_LOGI(TAG, "Camera shutter eyes started");
++        ESP_LOGI(TAG, "Instant camera animation started");
+     }
+ }
+
+diff --git a/main/stackchan/avatar/avatar/avatar.h b/main/stackchan/avatar/avatar/avatar.h
+--- a/main/stackchan/avatar/avatar/avatar.h
++++ b/main/stackchan/avatar/avatar/avatar.h
+@@ -70,6 +70,7 @@
+     }
+
+     // Returns the time needed to play the shutter before showing a photo preview.
++    virtual void setRemoteCamera(bool) {}
+     virtual uint32_t playPhotoShutter() { return 0; }
+     // Returns true when this skin handles the petting reaction itself.
+     virtual bool playPetReaction() { return false; }
+diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.h b/main/stackchan/avatar/skins/saoirse/saoirse.h
+--- a/main/stackchan/avatar/skins/saoirse/saoirse.h
++++ b/main/stackchan/avatar/skins/saoirse/saoirse.h
+@@ -102,6 +102,7 @@
+     enum class FarewellPose { Smile, Speaking, SoftSmile, EyesClosed };
+     void setFarewellPose(FarewellPose pose, int mouth_opening, uint8_t glow);
+     SaoirseAvatar();
++    void setRemoteCamera(bool active) override;
+     uint32_t playPhotoShutter() override;
+     bool playPetReaction() override;
+     ~SaoirseAvatar() override;  // destroys features/decorators before the panel (LVGL wrappers delete unconditionally)
+@@ -115,7 +116,8 @@
+     std::unique_ptr<uitk::lvgl_cpp::Container> _panel;
+     std::unique_ptr<PlushFace> _plush_face;
+     lv_obj_t* _shutter_layer = nullptr;
+-    int32_t _shutter_frame_ms = 0;
++    bool _remote_camera = false;
++    int32_t _shutter_frame_ms = -1;
+ };
+
+ }  // namespace stackchan::avatar
+diff --git a/main/stackchan/avatar/skins/saoirse/saoirse.cpp b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+--- a/main/stackchan/avatar/skins/saoirse/saoirse.cpp
++++ b/main/stackchan/avatar/skins/saoirse/saoirse.cpp
+@@ -30,50 +30,133 @@
+ constexpr int kScreenHeight = 240;
+ constexpr uint32_t kPhosphorGreen = 0x79F75B;
+ constexpr uint32_t kDimGreen = 0x509740;
+-constexpr uint32_t kShutterDurationMs = 520;
++constexpr uint32_t kShutterDurationMs = 1188;
+ constexpr uint32_t kEyeFrameMs = 33;
+
+-void drawDisc(lv_layer_t* layer, int x, int y, int radius, uint32_t color, int border = 0)
+-{
+-    if (radius <= 0) {
+-        return;
+-    }
+-    lv_draw_rect_dsc_t disc;
+-    lv_draw_rect_dsc_init(&disc);
+-    disc.radius = LV_RADIUS_CIRCLE;
+-    disc.bg_color = lv_color_hex(color);
+-    disc.border_color = lv_color_hex(kPhosphorGreen);
+-    disc.border_width = border;
+-    const lv_area_t bounds{x - radius, y - radius, x + radius - 1, y + radius - 1};
+-    lv_draw_rect(layer, &disc, &bounds);
+-}
+-
+-int radialOffset(int radius, int degrees)
+-{
+-    return (radius * lv_trigo_sin(degrees)) / LV_TRIGO_SIN_MAX;
+-}
+-
+-void drawLens(lv_layer_t* layer, int x, int y, int opening)
+-{
+-    drawDisc(layer, x, y, 46, 0x102C17, 3);
+-    drawDisc(layer, x, y, 39, 0x58B846);
+-
+-    const int aperture = 27 * opening / 100;
+-    const int rotation = 28 * (100 - opening) / 100;
+-    for (int blade = 0; blade < 6; ++blade) {
+-        const int angle = blade * 60 + rotation;
+-        lv_draw_line_dsc_t seam;
+-        lv_draw_line_dsc_init(&seam);
+-        seam.color = lv_color_hex(0x102C17);
+-        seam.width = 2;
+-        seam.p1.x = x + radialOffset(38, angle + 90);
+-        seam.p1.y = y + radialOffset(38, angle);
+-        seam.p2.x = x + radialOffset(aperture, angle + 133);
+-        seam.p2.y = y + radialOffset(aperture, angle + 43);
+-        lv_draw_line(layer, &seam);
+-    }
+-    drawDisc(layer, x, y, aperture, 0x000000);
+-}
++// Transparent accessory layer. LVGL clips these primitives to each dirty region.
++struct CameraArt {
++    lv_layer_t* layer;
++    int ox, oy;
++    void box(int x, int y, int w, int h, int r, uint32_t rgb, int opacity = 255,
++             int border = 0, uint32_t rim = 0) const
++    {
++        lv_draw_rect_dsc_t d;
++        lv_draw_rect_dsc_init(&d);
++        d.radius = r;
++        d.bg_color = lv_color_hex(rgb);
++        d.bg_opa = opacity;
++        d.border_width = border;
++        d.border_color = lv_color_hex(rim);
++        const lv_area_t bounds{ox+x, oy+y, ox+x+w-1, oy+y+h-1};
++        lv_draw_rect(layer, &d, &bounds);
++    }
++
++    void dot(int x, int y, int r, uint32_t c, int opacity = 255) const
++    {
++        box(x-r, y-r, 2*r, 2*r, r, c, opacity);
++    }
++
++    void goggles() const
++    {
++        // Leather strap, sprung nose bridge and twin brass lens barrels.
++        box(72, 104, 176, 20, 7, 0x452016, 255, 2, 0x241419);
++        box(74, 107, 172, 3, 1, 0xab5e2e);
++        box(140, 100, 40, 19, 8, 0xb06529, 255, 2, 0x452215);
++        box(143, 103, 34, 4, 2, 0xffde88);
++        for (int side : {-1, 1}) {
++            const int x = 160 + 37*side;
++            box(x+side*36-5, 100, 10, 27, 4, 0xe19b40, 255, 2, 0x4e2614);
++            dot(x, 116, 36, 0x331318, 135);
++            dot(x, 113, 35, 0x42221d);
++            dot(x, 111, 33, 0x89441c);
++            dot(x, 109, 31, 0xffdf87);
++            dot(x, 111, 30, 0xd88c32);
++            dot(x, 112, 27, 0x733411);
++            dot(x, 113, 25, 0xffca6a);
++            dot(x, 113, 24, 0x142033);
++            dot(x, 113, 21, 0x106378);
++            dot(x, 116, 18, 0x3bd7e5);
++            dot(x, 111, 18, 0x12435b);
++            dot(x, 112, 13, 0x081929);
++            dot(x-7, 104, 5, 0xe1fffb);
++            dot(x+7, 119, 2, 0x85e8ff);
++            for (int a = 0; a < 360; a += 60) {
++                const int px = x + 29 * lv_trigo_sin(a+90) / LV_TRIGO_SIN_MAX;
++                const int py = 111 + 29 * lv_trigo_sin(a) / LV_TRIGO_SIN_MAX;
++                dot(px, py, 2, 0x713714);
++                dot(px, py-1, 1, 0xffefad);
++            }
++        }
++    }
++
++    void instant(int ms, bool remote) const
++    {
++        // Ease up to the face, expose, then lower to reveal the emerging print.
++        const int rise = std::max(0, 264-ms);
++        const int settle = std::clamp(ms-430, 0, 220);
++        const int exit = std::max(0, ms-960);
++        const int rest = remote ? 153 : 129;
++        const int y = rest + (240-rest)*rise*rise/(264*264) + settle/(remote ? 14 : 7)
++                      + 110*exit*exit/(228*228);
++        const int paper = std::clamp((ms-490)/7, 0, 42);
++        if (paper) {
++            const int top = y-paper;
++            box(138, top, 44, 46, 2, 0xfff9e6, 255, 1, 0xb99e80);
++            box(142, top+4, 36, 28, 1, 0x60cddc);
++            dot(169, top+11, 4, 0xffeb98);
++            dot(153, top+29, 11, 0x21787a);
++            box(142, top+26, 36, 6, 1, 0x14465b);
++            box(139, top+32, 42, 13, 0, 0xfff9e6);
++        }
++        box(108,y-5,104,12,6,0x4c3441);
++        box(133,y-3,54,4,2,0x191626);
++        box(94,y,132,84,21,0x402433);
++        box(96,y+2,128,78,19,0x6597b2);
++        box(97,y+2,126,73,18,0xfff7e8);
++        box(98,y+5,124,69,16,0xb9ecf0);
++        box(99,y+8,34,66,15,0x82c9da);
++        box(102,y+9,26,58,12,0xabe6ee);
++        box(106,y+12,18,14,4,0x223449,255,2,0x558399);
++        box(109,y+14,7,4,2,0x92d2df);
++        box(189,y+11,26,13,4,0xfffcec,255,2,0x6095ad);
++        for (int x=194; x<213; x+=4) box(x,y+14,1,7,0,0xc3d9db);
++        dot(119,y+40,10,0x568ea8);
++        dot(119,y+38,8,0xff6c56);
++        dot(117,y+35,3,0xffba95);
++        dot(162,y+46,34,0x57869c);
++        dot(162,y+43,33,0xfffbeb);
++        dot(162,y+43,30,0x8cbccc);
++        dot(162,y+44,27,0x30324b);
++        dot(162,y+44,23,0x151628);
++        dot(162,y+44,19,0x596597);
++        dot(162,y+45,16,0x22203d);
++        dot(162,y+45,ms>=330 && ms<450 ? 4 : 12,0x070e1c);
++        dot(154,y+36,6,0xa4eff8);
++        dot(170,y+52,3,0x729bdf);
++        for (int side : {-1,1}) {
++            const int x = 160 + 65*side;
++            box(x-22,y+49,44,110,22,0x8b390e);
++            box(x-20,y+50,40,110,20,0xc65212);
++            box(x-16,y+54,32,104,16,0xec751c);
++            box(x-12,y+60,18,98,9,0xff9430);
++            for (int i=0; i<22; ++i)
++                box(x-15+(i*13)%30,y+74+(i*11)%35,2,4,1,0xffc772,90);
++            dot(x,y+53,21,0x87320f);
++            dot(x,y+51,19,0xff9534);
++            dot(x-2,y+48,14,0xffb351);
++            dot(x-side*12,y+42,9,0xb94c15);
++            dot(x-side*12,y+40,8,0xffab47);
++            for (int i : {-5,5}) box(x+i,y+51,2,6,1,0xd16b22);
++        }
++        if (ms>=330 && ms<494) {
++            const int strength = (494-ms)*255/164;
++            dot(202,y+17,29,0xfff7bf,strength/2);
++            dot(202,y+17,15,0xffffe9,strength);
++            box(200,y-11,4,56,2,0xffffff,strength);
++            box(174,y+15,56,4,2,0xffffff,strength);
++        }
++    }
++};
+
+ class PhosphorEye : public Feature {
+ public:
+@@ -887,8 +970,7 @@
+     lv_obj_remove_flag(_shutter_layer, LV_OBJ_FLAG_SCROLLABLE);
+     lv_obj_remove_flag(_shutter_layer, LV_OBJ_FLAG_CLICKABLE);
+     lv_obj_set_size(_shutter_layer, kScreenWidth, kScreenHeight);
+-    lv_obj_set_style_bg_color(_shutter_layer, lv_color_black(), 0);
+-    lv_obj_set_style_bg_opa(_shutter_layer, LV_OPA_COVER, 0);
++    lv_obj_set_style_bg_opa(_shutter_layer, LV_OPA_TRANSP, 0);
+     lv_obj_add_flag(_shutter_layer, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(_shutter_layer, [](lv_event_t* event) {
+         auto* avatar = static_cast<SaoirseAvatar*>(lv_event_get_user_data(event));
+@@ -898,6 +980,15 @@
+     _key_elements.speechBubble = std::make_unique<DefaultSpeechBubble>(
+         _panel->get(), lv_color_hex(plush_ready ? 0x25130C : 0x000000),
+         lv_color_hex(plush_ready ? 0xFFE9CC : 0xC7F5BC), font);
++}
++
++void SaoirseAvatar::setRemoteCamera(bool active)
++{
++    if (_remote_camera == active) return;
++    _remote_camera = active;
++    if (active) lv_obj_remove_flag(_shutter_layer, LV_OBJ_FLAG_HIDDEN);
++    else if (_shutter_frame_ms < 0) lv_obj_add_flag(_shutter_layer, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_invalidate(_shutter_layer);
+ }
+
+ uint32_t SaoirseAvatar::playPhotoShutter()
+@@ -915,12 +1006,14 @@
+         avatar->_shutter_frame_ms = frameMs;
+         lv_area_t area;
+         lv_obj_get_coords(avatar->_shutter_layer, &area);
+-        const lv_area_t lenses{area.x1 + 53, area.y1 + 66, area.x1 + 266, area.y1 + 157};
++        const lv_area_t lenses{area.x1 + 70, area.y1 + 110, area.x1 + 249, area.y1 + 239};
+         lv_obj_invalidate_area(avatar->_shutter_layer, &lenses);
+     });
+     lv_anim_set_completed_cb(&shutter, [](lv_anim_t* animation) {
+         auto* avatar = static_cast<SaoirseAvatar*>(animation->var);
+-        lv_obj_add_flag(avatar->_shutter_layer, LV_OBJ_FLAG_HIDDEN);
++        avatar->_shutter_frame_ms = -1;
++        if (!avatar->_remote_camera) lv_obj_add_flag(avatar->_shutter_layer, LV_OBJ_FLAG_HIDDEN);
++        else lv_obj_invalidate(avatar->_shutter_layer);
+     });
+     lv_anim_start(&shutter);
+     return kShutterDurationMs;
+@@ -928,15 +1021,11 @@
+
+ void SaoirseAvatar::drawPhotoShutter(lv_layer_t* layer) const
+ {
+-    // Hold the open lens briefly, close the blades, then open them again.
+-    const int frameMs = _shutter_frame_ms;
+-    const int closing = std::clamp((170 - frameMs) * 100 / 90, 0, 100);
+-    const int reopening = std::clamp((frameMs - 270) * 100 / 170, 0, 100);
+-    const int opening = std::max(closing, reopening);
+     lv_area_t area;
+     lv_obj_get_coords(_shutter_layer, &area);
+-    drawLens(layer, area.x1 + 99, area.y1 + 112, opening);
+-    drawLens(layer, area.x1 + 221, area.y1 + 112, opening);
++    const CameraArt art{layer, area.x1, area.y1};
++    if (_remote_camera) art.goggles();
++    if (_shutter_frame_ms >= 0) art.instant(_shutter_frame_ms, _remote_camera);
+ }
+
+ SaoirseAvatar::~SaoirseAvatar()
