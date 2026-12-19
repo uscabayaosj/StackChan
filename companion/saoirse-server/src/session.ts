@@ -49,6 +49,7 @@ export interface SessionDeps {
   /** Yields text (plain strings or text events) and, when `tools` are offered and the model wants them, one `tool_calls` event. */
   chat(messages: ChatMessage[], signal: AbortSignal, tools?: ToolSpec[]): AsyncGenerator<string | ChatEvent>;
   assistantChat?: SessionDeps['chat'];
+  cachedDuration?: (phrase: string) => number;
   synthesize(text: string, signal: AbortSignal): AsyncGenerator<Buffer>;
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -396,6 +397,8 @@ export class Session {
     this.inputPeak = 0;
   }
 
+  private readonly cueGrace = new Map<string, number>();
+
   private resetCapture(): void {
     this.pcmChunks = [];
     this.preRoll = [];
@@ -441,6 +444,7 @@ export class Session {
 
   private async process(pcm: Buffer, signal: AbortSignal, stats: { ms: number; peak: number }): Promise<void> {
     const wakeAt = this.wakeDetectedAt;
+    const capturedAt = this.deps.now();
     const text = await this.deps.transcribe(pcm, signal);
     if (this.abortRequested || !this.socket.isOpen) return;
     const heard = `utterance ${stats.ms} ms, peak rms ${stats.peak.toFixed(3)}`;
@@ -488,6 +492,9 @@ export class Session {
     let full = '';
     const spoken: string[] = [];
     const replyStartedAt = this.deps.now();
+    let answerAt: number | undefined;
+    let lastPacket: number | undefined;
+    let maxGap = 0, starvation = 0, hits = 0, cueFrames = 0;
     let firstAudioAt: number | undefined;
     let audioFrames = 0;
     /** Playback cursor: when (deps.now() time base) the device finishes the audio sent so far. */
@@ -501,11 +508,11 @@ export class Session {
       return full;
     };
 
-    const speak = async (sentence: string) => {
+    const speak = async (sentence: string, cue = false) => {
       if (this.abortRequested || !this.socket.isOpen || (busReply && spoken.length >= 2)) return;
       if (!ttsStarted) { this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'start' }); ttsStarted = true; this.state = 'speaking'; }
       this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'sentence_start', text: sentence });
-      spoken.push(sentence);
+      if (!cue) spoken.push(sentence);
       // Buffer one playback lead (1.8 s) or the entire sentence if shorter.
       // This absorbs synthesis jitter without waiting for a long sentence to finish.
       const sendFrame = async (frame: Buffer) => {
@@ -515,11 +522,20 @@ export class Session {
           await this.deps.sleep((lead - MAX_LEAD_FRAMES) * FRAME_MS);
           if (this.abortRequested || !this.socket.isOpen) return;
         }
+        if (this.deps.cachedDuration) {
+          const at = this.deps.now();
+          if (lastPacket !== undefined) maxGap = Math.max(maxGap, at - lastPacket);
+          if (streaming && lastPacket !== undefined && playEnd > -Infinity) starvation += Math.max(0, at - playEnd);
+          lastPacket = at;
+          if (cue) cueFrames++;
+          else answerAt ??= Math.max(playEnd, at);
+        }
         playEnd = Math.max(playEnd, this.deps.now()) + FRAME_MS;
         firstAudioAt ??= this.deps.now();
         audioFrames++;
         this.socket.sendBinary(frame);
       };
+      if (this.deps.cachedDuration?.(speechText(sentence))) hits++;
       const reserve: Buffer[] = [];
       let streaming = false;
       for await (const frame of this.deps.synthesize(speechText(sentence), signal)) {
@@ -545,6 +561,40 @@ export class Session {
       };
       timer = this.timers.setTimeout(tick, TOOL_KEEPALIVE_MS);
       return () => this.timers.clearTimeout(timer);
+    };
+
+    // Start read-only work during the thinking face. Keep audio serial and
+    // settle early failures even when synthesis is still pending.
+    const withFeedback = async (phrase: string, task: (s: AbortSignal) => Promise<string>) => {
+      const controller = new AbortController();
+      const combined = AbortSignal.any([signal, controller.signal]);
+      let stop: (() => void) | undefined;
+      let timer: unknown;
+      try {
+        const result = task(combined).then(value => ({ value }), error => ({ error }));
+        // Cold synthesis already adds a delay. Only debounce a ready clip.
+        const cached = this.deps.cachedDuration?.(phrase);
+        const grace = cached ? this.cueGrace.get(phrase) ?? 0 : 0;
+        const slow = !grace || await Promise.race([result.then(() => false), new Promise<boolean>(resolve => {
+          timer = this.timers.setTimeout(() => resolve(true), grace);
+        })]);
+        if (slow && !combined.aborted && this.socket.isOpen) {
+          sendEmotion();
+          const started = this.deps.now();
+          await speak(phrase, true);
+          if (!cached && !combined.aborted) {
+            this.cueGrace.set(phrase, Math.max(0, Math.min(100, this.deps.now() - started)));
+          }
+          if (!combined.aborted && this.socket.isOpen) stop = keepSpeaking();
+        }
+        const settled = await result;
+        if ('error' in settled) throw settled.error;
+        return settled.value;
+      } finally {
+        if (timer !== undefined) this.timers.clearTimeout(timer);
+        stop?.();
+        controller.abort();
+      }
     };
 
     const handleChunk = async (chunk: string) => {
@@ -631,18 +681,24 @@ export class Session {
         } else if (!origin) {
           full = 'Where are you starting from? Give me a named place or address.';
         } else {
-          sendEmotion();
-          await speak('I’ll check your calendar and route.');
-          if (this.abortRequested || signal.aborted) return;
-          const stopKeepAlive = keepSpeaking();
+          const run = (taskSignal: AbortSignal) => callWithDeadline('departure plan', DEPARTURE_PLAN_TIMEOUT_MS, taskSignal, s => plan(origin, s));
+          let stopKeepAlive: (() => void) | undefined;
           try {
-            full = await callWithDeadline('departure plan', DEPARTURE_PLAN_TIMEOUT_MS, signal, s => plan(origin, s));
+            if (this.deps.cachedDuration) {
+              full = await withFeedback('I’ll check your calendar and route.', run);
+            } else {
+              sendEmotion();
+              await speak('I’ll check your calendar and route.');
+              if (this.abortRequested || signal.aborted) return;
+              stopKeepAlive = keepSpeaking();
+              full = await run(signal);
+            }
           } catch {
             if (this.abortRequested || signal.aborted || !this.socket.isOpen) return;
             this.deps.log('could not finish the departure plan');
             full = 'I couldn’t finish checking when you should leave. Please try again.';
           } finally {
-            stopKeepAlive();
+            stopKeepAlive?.();
           }
         }
         if (this.abortRequested || signal.aborted) return;
@@ -704,24 +760,30 @@ export class Session {
           if (completed) this.assistantFollowUpUntil = this.deps.now() + ASSISTANT_FOLLOW_UP_MS;
           return;
         }
-        sendEmotion();
-        await speak('I’ll work through that.');
-        if (this.abortRequested || signal.aborted) return;
-        const stopKeepAlive = keepSpeaking();
-        try {
-          full = await callWithDeadline('assistant task', ASSISTANT_DEADLINE_MS, signal, s =>
+        const run = (taskSignal: AbortSignal) => callWithDeadline('assistant task', ASSISTANT_DEADLINE_MS, taskSignal, s =>
             this.workThroughTask(assistantTask, this.systemPrompt(now), assistantCalendar, s, liveLookups, card => {
               // The robot has one overlay. Save the route for when speech ends so another lookup
               // cannot replace it before the listener has time to read the directions.
               if (card.kind === 'directions') assistantDirectionsCard = card;
               else this.sendCard(card);
             }));
+        let stopKeepAlive: (() => void) | undefined;
+        try {
+          if (this.deps.cachedDuration) {
+            full = await withFeedback('I’ll work through that.', run);
+          } else {
+            sendEmotion();
+            await speak('I’ll work through that.');
+            if (this.abortRequested || signal.aborted) return;
+            stopKeepAlive = keepSpeaking();
+            full = await run(signal);
+          }
         } catch {
           if (this.abortRequested || signal.aborted || !this.socket.isOpen) return;
           this.deps.log('assistant task interrupted');
           full = 'I couldn’t finish checking that. Please give me one part to try again.';
         } finally {
-          stopKeepAlive();
+          stopKeepAlive?.();
         }
         if (this.abortRequested || signal.aborted) return;
         for (const line of acc.push(sendEmotion())) await speak(line);
@@ -990,6 +1052,11 @@ export class Session {
             this.reminderTimeChoice = pendingReminder?.choice === choice ? pendingReminder :
               { choice, expiresAt: this.deps.now() + 90_000 };
           }
+          if (this.deps.cachedDuration) this.deps.log('voice timing ' + JSON.stringify({
+            sttMs: now - capturedAt, answerMs: answerAt === undefined ? null : answerAt - capturedAt,
+            maxGapMs: maxGap, streamDeficitMs: starvation, hits, cueMs: cueFrames * FRAME_MS,
+            aborted: signal.aborted,
+          }));
           this.deps.log(`reply timing: route ${replyRoute}, first audio ${firstAudioAt === undefined ? 'none' : firstAudioAt - replyStartedAt + ' ms'}, voiced ${audioFrames * FRAME_MS} ms, stop ${this.deps.now() - replyStartedAt} ms`);
           this.socket.sendText({ session_id: this.sessionId, type: 'tts', state: 'stop' });
           // Echo guard only after a reply that played out; after an abort the device already

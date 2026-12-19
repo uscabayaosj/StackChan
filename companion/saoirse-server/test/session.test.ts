@@ -1789,3 +1789,51 @@ describe('Session tool-round keep-alive', () => {
     expect(env.sent.filter(m => m.type === 'tts' && m.state === 'sentence_start').map(m => m.text)).toEqual(['Checking.', 'Done.']);
   });
 });
+
+describe('Voice release candidate', () => {
+  it('routes the observed greeting variation directly without accepting extra commands', async () => {
+    const {wakeGreeting}=await import('../src/head_request.js');
+    for(const t of ['Hello, Sack Chan.','Hello, Stack Chan.','Hi Sack-Chan!']) expect(wakeGreeting.test(t)).toBe(true);
+    for(const t of ['Sack Chan','Hello, Sack Chan, stop','Hi Jack Chan','Hello, Sack Chen']) expect(wakeGreeting.test(t)).toBe(false);
+    const e=makeEnv();
+    e.deps.transcribe=async()=> 'Hello, Sack Chan.';
+    const model=vi.spyOn(e.deps,'chat');
+    const s=new Session(e.socket,e.deps,'greeting');
+    await s.handleText(hello);
+    await s.handleText(JSON.stringify({type:'listen',state:'start',mode:'auto'}));
+    utter(s,e);
+    await s.drain();
+    expect(model).not.toHaveBeenCalled();
+    expect(e.sent.filter(j=>j.state==='sentence_start').map(j=>j.text)).toEqual(['I’m listening.']);
+    s.dispose();
+  });
+  it('starts assistant work before speech completes and cancels both on interruption',async()=>{
+    const e=makeEnv();
+    e.deps.cachedDuration=()=>0;
+    e.deps.transcribe=async()=> 'Work this out. What is seven times eight?';
+    const events:string[]=[];
+    let started!:()=>void;
+    const ready=new Promise<void>(r=>{started=r});
+    e.deps.assistantChat=async function*(_,signal){
+      events.push('model');
+      await new Promise<void>(r=>signal.addEventListener('abort',()=>{events.push('cancel');r()},{once:true}));
+      yield '56';
+    };
+    e.deps.synthesize=async function*(text,signal){
+      events.push(text);
+      started();
+      await new Promise<void>(r=>signal.addEventListener('abort',()=>r(),{once:true}));
+      yield Buffer.from([1]);
+    };
+    const s=new Session(e.socket,e.deps,'parallel');
+    await s.handleText(hello);
+    await s.handleText(JSON.stringify({type:'listen',state:'start',mode:'auto'}));
+    utter(s,e);
+    await ready;
+    await s.handleText(JSON.stringify({type:'abort',reason:'wake_word_detected'}));
+    await s.drain();
+    expect(events).toEqual(['model','I’ll work through that.','cancel']);
+    expect(e.bins).toHaveLength(0);
+    s.dispose();
+  });
+});

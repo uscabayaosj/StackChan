@@ -1,3 +1,4 @@
+import { cachedSpeech } from './speech_cache.js';
 import http from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Config } from './config.js';
@@ -46,6 +47,10 @@ const sharedLog = (m: string): void => console.log(`[session] ${m}`);
  */
 export function createDeps(cfg: Config, codec: OpusCodec = createCodec(), fetchImpl: typeof fetch = fetch): SessionDeps {
   console.log("[model config]", cfg.llm.model, cfg.llm.protocol ?? (cfg.llm.providerOrder?.join(",") || "auto"), cfg.fallbackLlm?.model || "none");
+  const enabled = process.env.SAOIRSE_VOICE_CACHE !== '0';
+  const pcmCodec = { ...codec, encodeFrame: (pcm: Buffer) => pcm };
+  const cache = cachedSpeech(codec, (text, signal) =>
+    streamWithDeadline('TTS', cfg.ttsTimeoutMs, signal, s => synthesizeToFrames(cfg.elevenlabs, text, pcmCodec, fetchImpl, { signal: s, gain: cfg.speechGain })));
   return {
     config: cfg,
     codec,
@@ -59,7 +64,8 @@ export function createDeps(cfg: Config, codec: OpusCodec = createCodec(), fetchI
       streamWithDeadline('assistant model', cfg.llmTimeoutMs, signal, s => streamChatEventsWithFallback(
         cfg.assistantLlm ?? { ...cfg.llm, maxTokens: Math.max(cfg.llm.maxTokens, 850) },
         cfg.assistantLlm ? undefined : cfg.fallbackLlm, messages, fetchImpl, { signal: s, tools })),
-    synthesize: (text, signal) =>
+    cachedDuration: enabled ? cache.duration : undefined,
+    synthesize: enabled ? cache.synthesize : (text, signal) =>
       streamWithDeadline('TTS', cfg.ttsTimeoutMs, signal, s => synthesizeToFrames(cfg.elevenlabs, text, codec, fetchImpl, { signal: s, gain: cfg.speechGain })),
     now: () => Date.now(),
     sleep: (ms) => new Promise(r => setTimeout(r, ms)),

@@ -37,4 +37,6 @@ export function headRequest(input: string): HeadRequest | undefined {
   return { name: HEAD_ANGLES, args: { ...args, speed: 220 }, confirmation: `My head is at ${n} degrees ${direction}.` };
 }
 
-export const wakeGreeting = /^(?:hi|hey|hello)[,\s]+(?:stack[ -]?(?:chan|chen)|step chen|saoirse)[\s.!?]*$/i;
+// Scribe occasionally drops the t in a standalone greeting on the CoreS3.
+// Keep this alias out of action and device command parsing.
+export const wakeGreeting = /^(?:hi|hey|hello)[,\s]+(?:stack[ -]?(?:chan|chen)|step chen|sack[ -]chan|saoirse)[\s.!?]*$/i;

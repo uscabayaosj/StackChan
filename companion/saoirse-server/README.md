@@ -93,3 +93,11 @@ For a local run, use `.env.local`. `SAOIRSE_DEVICE_TOKEN` protects the voice con
 Try “What’s on my calendar tomorrow?” or “Add piano practice to my calendar tomorrow from three to four in the afternoon.” To edit a one-off event without guests, give its current title and date, then say what should change. After hearing the preview, say “confirm calendar change” within 45 seconds to save it. Say “cancel calendar change” to discard it. A different request discards the pending change.
 
 The Apple credential stays on the server. Calendar results go to the robot display and the existing speech synthesis service. The language model interprets calendar requests from speech transcripts. Event results are kept out of the language model’s input and normal conversation history.
+
+### Voice response caching and timing
+
+Each WebSocket connection keeps up to five fixed confirmations as post-gain PCM for the selected voice. Only complete clips up to 30 frames qualify, for a total of at most 432000 bytes of PCM. Reconnects start cold. Each replay uses the current Opus encoder. Free-form responses and personal results are excluded.
+
+Assistant mode and departure planning start work while the introductory phrase is prepared. A cached introduction may be skipped if the task finishes within the shorter of 100 ms and the observed initial synthesis time. Direct device actions retain their original order. Set `SAOIRSE_VOICE_CACHE=0` and restart or redeploy to disable both caching and parallel feedback.
+
+The `voice timing` log records milliseconds from transcription request to estimated answer playback including queued audio. It also reports synthesis cache hits, introductory audio duration and packet timing. Device output and microphone endpointing need separate measurements.
